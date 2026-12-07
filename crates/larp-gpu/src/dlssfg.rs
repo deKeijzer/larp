@@ -1208,6 +1208,8 @@ struct Presenting {
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
+    /// Present ordinal that enqueued the pictures in `waiting`.
+    waiting_frame: u64,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
@@ -1257,6 +1259,7 @@ impl Presenting {
             refused: None,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
+            waiting_frame: 0,
             last: None,
             interval: Duration::from_micros(33_333),
             earlier: None,
@@ -1309,6 +1312,7 @@ impl Presenting {
                 own.list.Reset(&own.allocator, None)?;
                 record(&own.list);
                 own.list.Close()?;
+                let _phase = crate::present_phases::scope("fg_submit");
                 host.run_own(&own.list, &self.fence, self.sent + 1)
             })()
         };
@@ -1333,6 +1337,7 @@ impl Presenting {
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
+        let _show_phase = crate::present_phases::scope("fg_show");
         let Some(pictures) = self.pictures.clone() else { return };
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -1340,6 +1345,7 @@ impl Presenting {
         };
         // SAFETY: our swap chain.
         let back = unsafe {
+            let _phase = crate::present_phases::scope("fg_backbuffer");
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
@@ -1351,6 +1357,7 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
+        let record_phase = crate::present_phases::scope("fg_show_run");
         let ran = self.run(host, |list| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -1384,6 +1391,7 @@ impl Presenting {
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         });
+        drop(record_phase);
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
@@ -1395,14 +1403,19 @@ impl Presenting {
 
     fn present(&self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        let result = {
+            let _phase = crate::present_phases::scope("fg_dxgi");
+            // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+            unsafe { self.swap_chain.Present(0, crate::host::present_flags()) }
+        };
+        crate::host::presented(result);
         PRESENTED.fetch_add(1, Relaxed);
     }
 
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
+        let _phase = crate::present_phases::scope("catch_up");
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
@@ -1958,6 +1971,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    frame: u64,
 ) -> bool {
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
@@ -1970,7 +1984,10 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
-    let mut presenting = held(&PRESENTING);
+    let mut presenting = {
+        let _phase = crate::present_phases::scope("fg_lock");
+        held(&PRESENTING)
+    };
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
@@ -1993,6 +2010,7 @@ pub(crate) fn present(
         let step = clamp_step(p.step);
         p.interval = (p.interval + step) / 2;
     }
+    let prep_phase = crate::present_phases::scope("fg_prepare");
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
@@ -2070,6 +2088,8 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    drop(prep_phase);
+    let primary_phase = crate::present_phases::scope("fg_primary_run");
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2116,6 +2136,7 @@ pub(crate) fn present(
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     )]);
                 }
+                let evaluation_phase = crate::present_phases::scope("fg_evaluate");
                 match &feature.of {
                     Of::Ngx(ngx) => {
                         let evaluation = Evaluation {
@@ -2198,6 +2219,7 @@ pub(crate) fn present(
                         failure = context.generate(list, &frame).err();
                     }
                 }
+                drop(evaluation_phase);
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()
@@ -2215,6 +2237,7 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    drop(primary_phase);
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
@@ -2277,6 +2300,7 @@ pub(crate) fn present(
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);
+    p.waiting_frame = frame;
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
     }
@@ -2372,6 +2396,7 @@ fn pacer() {
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                        let _frame_phases = crate::present_phases::pacer(p.waiting_frame);
                         p.show(host, shown);
                     }
                     presenting

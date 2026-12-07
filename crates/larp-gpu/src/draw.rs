@@ -22,8 +22,10 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
-use crate::pipeline::host::HostPipeline;
+use crate::pipeline::host::{ConstantRun, HostPipeline};
 use crate::tablefill::Described;
+
+mod dependencies;
 
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
@@ -1965,12 +1967,35 @@ enum Arg {
 /// One root parameter's argument as the host list has it.
 #[derive(Default)]
 struct Had {
-    /// 0 while not known, else the [`Arg`].
+    /// 0 while unknown, otherwise the [`Arg`] plus a constant-change prediction bit.
     kind: u8,
     /// A view's address or a table's handle.
     value: u64,
     /// A block of constants.
     words: Vec<u32>,
+}
+
+impl Had {
+    // A changed block still holds the exact valid words, but the next draw
+    // can go straight to reconstruction. Only the constant kind uses this bit.
+    const CHANGING: u8 = 0x80;
+
+    /// Returns whether the host must be given the block. The comparison
+    /// also predicts whether an early source probe is useful next time.
+    #[inline]
+    fn update_constants(&mut self, values: &[u32]) -> bool {
+        let constants = Arg::Constants as u8;
+        let known = self.kind & !Self::CHANGING == constants;
+        if known && self.words == values {
+            self.kind = constants;
+            return false;
+        }
+        // A first bind has no change history. Try the next draw immediately.
+        self.kind = if known { constants | Self::CHANGING } else { constants };
+        self.words.clear();
+        self.words.extend_from_slice(values);
+        true
+    }
 }
 
 /// The root arguments the host list has, by bind point (graphics, compute)
@@ -1993,7 +2018,41 @@ struct Sent {
     had: [Vec<Had>; 2],
 }
 
+fn fast_draw_constants() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_FAST_DRAW_CONSTANTS", "reuse unchanged draw constants")
+}
+
 impl Sent {
+    /// Compare current title values directly to the words recorded on this list.
+    /// No title mutation, address, or pipeline identity is used as a cache key.
+    fn same_source_words(&self, compute: bool, param: u32, roots: &[Root], runs: &[ConstantRun]) -> bool {
+        let Some(had) = self.had[usize::from(compute)].get(param as usize) else {
+            return false;
+        };
+        // A predicted change also misses this check without visiting a source range.
+        if had.kind != Arg::Constants as u8
+            || runs.last().is_none_or(|run| usize::from(run.end) != had.words.len())
+        {
+            return false;
+        }
+        let mut begin = 0;
+        for run in runs {
+            let end = usize::from(run.end);
+            let words = &had.words[begin..end];
+            let same = match run.source {
+                Some((slot, first)) => {
+                    let Some(Root::Constants(source)) = roots.get(usize::from(slot)) else { return false };
+                    source.get(first as usize..).and_then(|s| s.get(..words.len())) == Some(words)
+                }
+                None => words.iter().all(|&word| word == 0),
+            };
+            if !same { return false; }
+            begin = end;
+        }
+        true
+    }
+
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
     fn begin(&mut self, compute: bool) {
@@ -2057,13 +2116,10 @@ impl Sent {
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
         let had = self.at(compute, param);
-        if had.kind == Arg::Constants as u8 && had.words == values {
+        if !had.update_constants(values) {
             add(N::RootConstantsSame, 1);
             return;
         }
-        had.kind = Arg::Constants as u8;
-        had.words.clear();
-        had.words.extend_from_slice(values);
         add(N::RootConstants, 1);
         let (l, count) = (&list.list, values.len() as u32);
         // SAFETY: the caller's.
@@ -3033,6 +3089,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let _bind_timing = crate::draw_constant_stats::begin_bind(compute);
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
@@ -3173,33 +3230,42 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
-                let mut values = std::mem::take(&mut self.scratch.values);
-                values.clear();
-                values.resize(dwords as usize, 0);
-                for u in &t.host.user_data {
-                    if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
-                        let roots = if compute { &self.compute } else { &self.graphics };
-                        values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find(a, 1, Asker::ViewBias)
-                        });
-                        continue;
+                let timing = crate::draw_constant_stats::begin(compute);
+                let eligible = !plan.constant_runs.is_empty();
+                let reused = !compute && eligible && fast_draw_constants()
+                    && self.sent.same_source_words(compute, param, self.roots_ref(compute), &plan.constant_runs);
+                if reused {
+                    crate::tablefill::add(crate::tablefill::N::RootConstantsSame, 1);
+                } else {
+                    let mut values = std::mem::take(&mut self.scratch.values);
+                    values.clear();
+                    values.resize(dwords as usize, 0);
+                    for u in &t.host.user_data {
+                        if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
+                            let roots = if compute { &self.compute } else { &self.graphics };
+                            values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
+                                self.memo.find(a, 1, Asker::ViewBias)
+                            });
+                            continue;
+                        }
+                        if let RootType::Other(kind) = u.root {
+                            values[u.index as usize] =
+                                self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                            continue;
+                        }
+                        let listed = made
+                            .iter()
+                            .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                        values[u.index as usize] = match listed {
+                            Some(&(_, offset)) => offset,
+                            None => self.user_value(compute, u.slot, u.root, u.dword),
+                        };
                     }
-                    if let RootType::Other(kind) = u.root {
-                        values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
-                        continue;
-                    }
-                    let listed = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
-                    values[u.index as usize] = match listed {
-                        Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
-                    };
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe { self.sent.constants(list, compute, param, &values) };
+                    self.scratch.values = values;
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe { self.sent.constants(list, compute, param, &values) };
-                self.scratch.values = values;
+                timing.finish(eligible, reused, dwords);
             }
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
@@ -4028,6 +4094,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        let dependency = self.begin_dependencies(list, "dispatch", true, false, None, &[x.into(), y.into(), z.into()]);
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -4047,6 +4114,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        crate::dispatch_deps::end(list, dependency);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -4862,8 +4930,10 @@ impl State {
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                    let dependency = self.begin_dependencies(list, "mesh", false, false, None, &[x.into(), 1, 1]);
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
+                    crate::dispatch_deps::end(list, dependency);
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -4977,6 +5047,7 @@ impl State {
         compute: bool,
         made: &mut Vec<(u8, u32)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let mut timing = crate::table_list_stats::Timing::begin(compute);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
@@ -4987,7 +5058,7 @@ impl State {
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected);
-        let handle = self.stage_lists(list, t, plan, compute, made, lists);
+        let handle = self.stage_lists(list, t, plan, compute, made, lists, &mut timing);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
@@ -4995,6 +5066,7 @@ impl State {
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
         }
+        timing.finish(list);
         handle
     }
 
@@ -5022,6 +5094,7 @@ impl State {
         compute: bool,
         made: &mut Vec<(u8, u32)>,
         (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        timing: &mut crate::table_list_stats::Timing,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5058,6 +5131,7 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        let fast = crate::table_list_stats::fast();
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -5120,7 +5194,7 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built, fast, timing);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
@@ -5136,8 +5210,11 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
+            let scan = view_slots_to_scan(&built.bytes, table_plan.every_slot, &table_plan.slot_bits, fast);
+            if scan.len() != built.bytes.len() {
+                timing.skipped_views(built.bytes.len());
+            }
+            let viewed: Vec<(u32, ResourceType)> = scan
                 .iter()
                 .filter(|&&k| {
                     let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
@@ -5312,6 +5389,8 @@ impl State {
         now: Counts,
         reads: Reads<'_>,
         built: &mut Built,
+        fast: bool,
+        timing: &mut crate::table_list_stats::Timing,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
         let writes = match described {
@@ -5372,6 +5451,11 @@ impl State {
             let opened = built.counts.objects != now.objects;
             // Whether a word is another than the list before had there (the
             // draws recorded before read that list where it lies).
+            // The generic path walks all final entries a second time to
+            // summarize owed work. Builds already visit every entry in order.
+            // Larger tables amortize the contiguous stock scan well.
+            let fuse_owed = fuse_small_table(fast, built.entries.len());
+            if fuse_owed { built.clear_owed(); }
             let mut changed = !from_before;
             let (mut carried, mut next_bytes) = (0u64, 0);
             built.found.clear();
@@ -5406,6 +5490,7 @@ impl State {
                             Lasts::Opening if opened => old | OWED,
                             _ => old,
                         };
+                        if fuse_owed { built.add_owed(built.entries[i]); }
                         if was_bytes {
                             built.bytes.push(slot);
                         }
@@ -5435,8 +5520,10 @@ impl State {
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
                 built.entries[i] = walked(e, &entry);
+                if fuse_owed { built.add_owed(built.entries[i]); }
             }
-            built.owe();
+            if !fuse_owed { built.owe(); }
+            timing.built(built.entries.len(), fuse_owed);
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
@@ -6240,11 +6327,14 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            let dependency = self.begin_dependencies(list, "draw", false, false, None,
+                &[count.into(), instances.into(), from.into(), first_instance.into()]);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            crate::dispatch_deps::end(list, dependency);
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -6528,11 +6618,14 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
+            let dependency = self.begin_dependencies(list, "draw_indexed", false, true, None,
+                &[indices.into(), instances.into(), first.into(), base as u32 as u64, first_instance.into()]);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            crate::dispatch_deps::end(list, dependency);
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
@@ -6746,6 +6839,13 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        let trace_kind = match kind {
+            DISPATCH => "dispatch_indirect",
+            MESH => "mesh_indirect",
+            INDEXED => "draw_indexed_indirect",
+            _ => "draw_indirect",
+        };
+        let dependency = self.begin_dependencies(list, trace_kind, kind == DISPATCH, kind == INDEXED, Some((arguments, len, count)), &[]);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -6768,6 +6868,7 @@ impl State {
                 )
             }
         };
+        crate::dispatch_deps::end(list, dependency);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -6998,6 +7099,17 @@ fn walked(entry: u32, found: &Entry) -> u32 {
         | (found.lasts as u32) << LASTS_SHIFT
 }
 
+#[inline]
+fn fuse_small_table(fast: bool, entries: usize) -> bool {
+    fast && entries <= 32
+}
+
+/// A shader with no slot-only inputs cannot reinterpret any fed-heap word as
+/// a view. Keep the ordinary scan whenever any slot can require that work.
+fn view_slots_to_scan<'a>(bytes: &'a [TableSlot], every: bool, slots: &[u64], fast: bool) -> &'a [TableSlot] {
+    if fast && !every && slots.is_empty() { &[] } else { bytes }
+}
+
 impl Built {
     /// Sets `owed` and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
@@ -7010,6 +7122,21 @@ impl Built {
                 self.owing[k / 64] |= 1 << (k % 64);
                 self.owed += 1;
             }
+        }
+    }
+
+    fn clear_owed(&mut self) {
+        self.owed = 0;
+        self.owing.clear();
+        self.owing.resize(self.words.len().div_ceil(64), 0);
+    }
+
+    #[inline]
+    fn add_owed(&mut self, entry: u32) {
+        if entry & OWED != 0 {
+            let k = (entry & crate::tablefill::INDEX) as usize;
+            self.owing[k / 64] |= 1 << (k % 64);
+            self.owed += 1;
         }
     }
 
@@ -7468,5 +7595,233 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+}
+
+#[cfg(test)]
+mod constant_run_tests {
+    use super::*;
+    use larp_shader::emit::UserData;
+
+    fn word(index: u32, slot: u8, dword: u32) -> UserData {
+        UserData { index, slot, root: RootType::Constants, dword }
+    }
+
+    fn known(sent: &mut Sent, compute: bool, words: &[u32]) {
+        let had = sent.at(compute, 2);
+        had.kind = Arg::Constants as u8;
+        had.words = words.to_vec();
+    }
+
+    #[test]
+    fn compares_reordered_slots_holes_and_partial_writes() {
+        let plan = ConstantRun::layout(&[word(3, 0, 1), word(0, 1, 0), word(1, 1, 1)], 4);
+        let mut state = State::default();
+        state.set_constants(false, 0, &[11], 1);
+        state.set_constants(false, 1, &[7, 9], 0);
+        known(&mut state.sent, false, &[7, 9, 0, 11]);
+        let hit = |s: &State| s.sent.same_source_words(false, 2, &s.graphics, &plan);
+        assert!(hit(&state));
+        state.set_constants(false, 1, &[42], 1);
+        assert!(!hit(&state));
+        state.set_constants(false, 1, &[9], 1);
+        assert!(hit(&state));
+        known(&mut state.sent, false, &[7, 9, 123, 11]);
+        assert!(!hit(&state));
+    }
+
+    #[test]
+    fn validates_bind_point_root_type_width_and_layout_changes() {
+        let a = ConstantRun::layout(&[word(0, 0, 0)], 4);
+        let b = ConstantRun::layout(&[word(0, 1, 0)], 4);
+        let roots = [Root::Constants(vec![7]), Root::Constants(vec![8])];
+        let mut sent = Sent::default();
+        known(&mut sent, true, &[7, 0, 0, 0]);
+        assert!(sent.same_source_words(true, 2, &roots, &a));
+        assert!(!sent.same_source_words(true, 2, &roots, &b));
+        assert!(!sent.same_source_words(false, 2, &roots, &a));
+        assert!(!sent.same_source_words(true, 2, &[Root::Table(7)], &a));
+        assert!(!sent.same_source_words(true, 2, &[Root::Constants(vec![])], &a));
+        sent.forget(true, 2);
+        assert!(!sent.same_source_words(true, 2, &roots, &a));
+        known(&mut sent, true, &[7, 0, 0, 0]);
+        sent.begin(true);
+        assert!(!sent.same_source_words(true, 2, &roots, &a));
+        known(&mut sent, true, &[7]);
+        assert!(!sent.same_source_words(true, 2, &roots, &a));
+    }
+
+    // Call the stock title-word resolver for each entry, including its zero
+    // defaults, in translator order. This is the original constants-only loop.
+    fn stock_words(state: &State, compute: bool, data: &[UserData], words: &mut Vec<u32>) {
+        words.clear();
+        words.resize(8, 0);
+        for u in data {
+            words[u.index as usize] = state.user_value(compute, u.slot, u.root, u.dword);
+        }
+    }
+
+    #[test]
+    fn optimized_decisions_match_stock_across_a_sequence_of_draws() {
+        let layout = [word(4, 0, 2), word(1, 1, 1), word(0, 1, 0)];
+        let permuted = [word(4, 1, 1), word(1, 0, 2), word(0, 1, 0)];
+        let mut state = State::default();
+        let mut words = Vec::new();
+        for frame in 0..10 {
+            let compute = frame == 7;
+            let data = if frame >= 6 { &permuted } else { &layout };
+            match frame {
+                1 => {
+                    state.set_constants(false, 0, &[81], 2);
+                    state.set_constants(false, 1, &[7, 12], 0);
+                }
+                3 => state.set_constants(false, 1, &[20], 1),
+                5 => state.sent.begin(false),
+                7 => state.set_constants(true, 0, &[81], 2),
+                8 => state.sent.forget(false, 2),
+                _ => {}
+            }
+            stock_words(&state, compute, data, &mut words);
+            let plan = ConstantRun::layout(data, 8);
+            let hit = state.sent.same_source_words(compute, 2, state.roots_ref(compute), &plan);
+            assert_eq!(hit, frame == 9, "frame {frame}");
+            if hit {
+                assert_eq!(state.sent.at(compute, 2).words, words, "retained words on frame {frame}");
+            } else {
+                state.sent.at(compute, 2).update_constants(&words);
+                assert_eq!(state.sent.at(compute, 2).words, words, "reconstructed frame {frame}");
+            }
+        }
+    }
+
+    #[test]
+    fn changed_blocks_probe_again_after_a_stock_equality_or_a_new_bind() {
+        let plan = ConstantRun::layout(&[word(0, 0, 0)], 4);
+        let mut sent = Sent::default();
+        let probe = |s: &Sent, v| s.same_source_words(false, 2, &[Root::Constants(vec![v])], &plan);
+        let store = |s: &mut Sent, v| s.at(false, 2).update_constants(&[v, 0, 0, 0]);
+
+        assert!(store(&mut sent, 10));
+        assert!(probe(&sent, 10)); // first valid bind predicts stability
+        assert!(!probe(&sent, 11));
+        assert!(store(&mut sent, 11));
+        assert!(!probe(&sent, 11)); // even equal sources bypass probing after a change
+        assert!(store(&mut sent, 12));
+        assert!(!probe(&sent, 12)); // continuously changing inputs stay on stock
+        assert!(!store(&mut sent, 12));
+        assert!(probe(&sent, 12)); // one stock equality rearms the probe
+        assert!(store(&mut sent, 13));
+        sent.forget(false, 2);
+        assert!(store(&mut sent, 13));
+        assert!(probe(&sent, 13));
+        assert!(store(&mut sent, 14));
+        sent.begin(false);
+        assert!(store(&mut sent, 14));
+        assert!(probe(&sent, 14));
+        assert!(store(&mut sent, 15));
+        sent.at(false, 2).kind = Arg::Srv as u8;
+        assert!(store(&mut sent, 15));
+        assert!(probe(&sent, 15));
+    }
+
+    #[test]
+    #[ignore = "short manual CPU microbenchmark; use --ignored --nocapture"]
+    fn compare_constant_work_for_stable_and_changing_draws() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let layout: Vec<_> = (0..8).map(|i| word(i, (i / 4) as u8, i % 4)).collect();
+        let plan = ConstantRun::layout(&layout, 8);
+        for changes in [false, true] {
+            for fast in [false, true] {
+                let mut state = State::default();
+                state.set_constants(false, 0, &[1, 2, 3, 4], 0);
+                state.set_constants(false, 1, &[5, 6, 7, 8], 0);
+                let mut scratch = Vec::with_capacity(8);
+                let mut hits = 0;
+                let start = Instant::now();
+                for i in 0..8192 {
+                    if changes { state.set_constants(false, 1, &[black_box(i)], 1); }
+                    if fast && state.sent.same_source_words(false, 2, black_box(&state.graphics), &plan) {
+                        hits += 1;
+                    } else {
+                        stock_words(black_box(&state), false, &layout, &mut scratch);
+                        state.sent.at(false, 2).update_constants(&scratch);
+                    }
+                    black_box(&state.sent);
+                }
+                eprintln!("8-word constants CPU only: changes={changes} fast={fast} early_hits={hits} elapsed={:?}", start.elapsed());
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_or_overlapping_layouts_take_the_original_path() {
+        for root in [RootType::Table, RootType::Other(1)] {
+            let mut dynamic = word(1, 0, 1);
+            dynamic.root = root;
+            assert!(ConstantRun::layout(&[word(0, 0, 0), dynamic], 4).is_empty());
+        }
+        assert!(ConstantRun::layout(&[word(1, 0, 0), word(1, 1, 0)], 4).is_empty());
+        assert!(ConstantRun::layout(&[word(4, 0, 0)], 4).is_empty());
+        assert!(ConstantRun::layout(&[], 0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod table_list_work_tests {
+    use super::*;
+
+    #[test]
+    fn small_table_cutoff_and_rollback() {
+        assert!(fuse_small_table(true, 31));
+        assert!(fuse_small_table(true, 32));
+        assert!(!fuse_small_table(true, 33));
+        assert!(!fuse_small_table(false, 32));
+    }
+
+    #[test]
+    fn fused_owed_work_matches_stock_after_carries_and_resets() {
+        let mut b = Built::default();
+        b.owing = vec![u64::MAX; 8];
+        b.owed = 99;
+        for slots in [257usize, 2, 193, 128, 1] {
+            b.words.resize(slots, 0);
+            b.entries.clear();
+            let mut expected = Vec::new();
+            for entry in 0..(slots * 2) {
+                let k = (entry * 37) % slots;
+                let owes = entry % 3 != 0;
+                expected.push(k as u32 | if owes { OWED } else { 0 });
+            }
+            b.clear_owed();
+            // Entries may come from either a carried descriptor or a fresh one.
+            for &e in &expected { b.add_owed(e); }
+            let fused = (b.owed, b.owing.clone());
+            b.entries = expected;
+            b.owe();
+            assert_eq!(fused, (b.owed, b.owing.clone()));
+            for k in 0..slots {
+                assert_eq!(b.owes(k as u32), b.entries.iter().any(|&e| e & OWED != 0 && (e & crate::tablefill::INDEX) == k as u32));
+            }
+        }
+    }
+
+    #[test]
+    fn view_slot_shortcut_matches_stock_and_preserves_fallback_order() {
+        let bytes: [TableSlot; 5] = [68, 2, 63, 3, 12];
+        let marked: [TableSlot; 3] = [2, 68, 3];
+        for every in [false, true] {
+            for slots in [vec![], vec![8], vec![0, 16]] {
+                let selected = |fast| view_slots_to_scan(&bytes, every, &slots, fast).iter().copied()
+                    .filter(|&k| (every || slots.get(k as usize / 64).is_some_and(|v| v & (1u64 << (k % 64)) != 0))
+                        && marked.contains(&k)).collect::<Vec<_>>();
+                assert_eq!(selected(true), selected(false));
+                if every || !slots.is_empty() {
+                    assert_eq!(view_slots_to_scan(&bytes, every, &slots, true), &bytes);
+                } else {
+                    assert!(view_slots_to_scan(&bytes, every, &slots, true).is_empty());
+                }
+            }
+        }
     }
 }

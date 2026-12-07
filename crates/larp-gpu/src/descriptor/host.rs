@@ -2763,7 +2763,7 @@ thread_local! {
 /// RAII guard restoring [`MEMO_LIST`] when a bind scope exits.
 /// Holds `None` when `LARP_COPY_MEMO` is disabled so neither entry nor drop
 /// touches `MEMO_LIST` TLS.
-pub(crate) struct MemoScope(Option<usize>);
+pub(crate) struct MemoScope(Option<usize>, #[allow(dead_code)] Option<super::copy_memo_trace::Bind>);
 
 impl Drop for MemoScope {
     fn drop(&mut self) {
@@ -2776,11 +2776,11 @@ impl Drop for MemoScope {
 #[inline]
 fn memo_scope_with(list: usize, enabled: bool) -> MemoScope {
     if !enabled {
-        return MemoScope(None);
+        return MemoScope(None, None);
     }
     let prev = MEMO_LIST.get();
     MEMO_LIST.set(list);
-    MemoScope(Some(prev))
+    MemoScope(Some(prev), super::copy_memo_trace::begin())
 }
 
 /// Scopes [`find_in_list`] lookups on this thread to `list` until dropped.
@@ -2814,6 +2814,7 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
         return crate::shadow::find(address, len);
     }
     if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
+        super::copy_memo_trace::record(super::copy_memo_trace::Outcome::Fed);
         return Some(fed.clone());
     }
     let seq_before = crate::descriptor::stage::seq();
@@ -2827,8 +2828,19 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
             len,
             crate::descriptor::stage::seq,
             crate::frame::current,
-            |shadow| shadow.used_again(),
-            crate::shadow::find,
+            |shadow| {
+                shadow.used_again();
+                super::copy_memo_trace::record(super::copy_memo_trace::Outcome::Hit);
+            },
+            |address, len| {
+                let found = crate::shadow::find(address, len);
+                super::copy_memo_trace::record(if found.is_some() {
+                    super::copy_memo_trace::Outcome::Resolved
+                } else {
+                    super::copy_memo_trace::Outcome::Unresolved
+                });
+                found
+            },
         )
     })
 }

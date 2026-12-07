@@ -56,7 +56,9 @@
 //!
 //! The sums (`LARP_CARD_TIMES`, [`times`]): each stretch between two
 //! timestamps is added to its mark's name when the list lands, by queue, and
-//! the frame line is followed by the heaviest forty. Dispatches go under
+//! the frame line is followed by the heaviest forty, or up to 512 with
+//! `LARP_CARD_REPORT_ZONES`. That option also reports complete sums by
+//! work kind. It does not change the number of timestamp queries. Dispatches go under
 //! their program, and with the sums on so do draws, under their pipeline's
 //! programs (not their set of targets, the profiler's coarser zones): a
 //! timestamp wherever the draws change pipeline. Under vkd3d-proton that
@@ -118,6 +120,36 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+/// How many already-accumulated entries to print. Unset, zero, or invalid
+/// selects the original report. A finite cap bounds formatting and log I/O.
+fn report_zone_limit() -> Option<usize> {
+    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("LARP_CARD_REPORT_ZONES").ok()?.parse::<usize>().ok().filter(|&n| n > 0).map(|n| n.min(512))
+    })
+}
+
+// A distinct internal prefix preserves the pipeline type even if a user's
+// shader alias begins with "layer:" or "draws:". The printed work labels
+// retain their original spelling.
+const DISPATCHES: &str = "dispatches: ";
+
+fn work_kind(name: &str) -> usize {
+    if name == "draws" || name.starts_with(DRAWS) {
+        0
+    } else if name == "dispatches" || name.starts_with(DISPATCHES) {
+        1
+    } else if name.starts_with("layer: ") {
+        2
+    } else {
+        3
+    }
+}
+
+fn reported_work_name(name: &str, typed_names: bool) -> &str {
+    if typed_names { name.strip_prefix(DISPATCHES).unwrap_or(name) } else { name }
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
@@ -166,7 +198,7 @@ pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
 }
 
 /// The timestamps of a list and where they are read.
-struct Stamps {
+pub(crate) struct Stamps {
     heap: ID3D12QueryHeap,
     /// Room for the heap's timestamps twice: a close reads them back into
     /// the first half, and a close that measures the read-back
@@ -262,6 +294,23 @@ fn stamps(count: u32) -> Option<Stamps> {
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
     Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
+}
+
+impl Stamps {
+    pub(crate) fn for_dependencies(count: u32) -> Option<Self> { stamps(count) }
+    pub(crate) fn mark(&self, list: &ID3D12GraphicsCommandList, at: u32) {
+        debug_assert!(at < self.count);
+        unsafe { list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+    }
+    pub(crate) fn resolve(&self, list: &ID3D12GraphicsCommandList, count: u32) {
+        debug_assert!(count > 0 && count <= self.count);
+        unsafe { list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count, &self.back, 0) };
+    }
+    /// Caller has observed completion of the only submission using these slots.
+    pub(crate) unsafe fn landed_tick(&self, at: u32) -> u64 {
+        debug_assert!(at < self.count);
+        unsafe { self.at.add(at as usize).read() }
+    }
 }
 
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
@@ -626,6 +675,13 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
     if !on() {
         return;
     }
+    if crate::dispatch_deps::was_sampled(list) {
+        crate::dispatch_deps::landed(queue, sent.submission, list, || {
+            let m = list.zones.marks();
+            m.stamps.as_ref().filter(|_| m.closed > 1 && m.closed == m.marks.len() + 1)
+                .map_or(0, |s| unsafe { s.landed_tick(0) })
+        });
+    }
     landed_on(queue, &list.zones, sent);
 }
 
@@ -843,6 +899,8 @@ pub(crate) fn report() {
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
+    let zone_limit = report_zone_limit();
+    let mut bucket_ms = [[0.0; 4]; 2];
     // The draws again by the program of their last stage: one pixel
     // program is in many pipelines, each too light for the forty.
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
@@ -861,15 +919,18 @@ pub(crate) fn report() {
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {
+            if zone_limit.is_some() {
+                bucket_ms[queue][work_kind(name)] += ms(s.ticks) / frames;
+            }
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
             }
         }
-        all.extend(
-            sums.into_iter()
-                .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),
-        );
+        all.extend(sums.into_iter().map(|(name, s)| {
+            let name = reported_work_name(&name, zone_limit.is_some());
+            (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))
+        }));
         let mut gap = |s: Sum, name: String| {
             if s.stretches > 0 {
                 all.push((ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), name));
@@ -907,13 +968,17 @@ pub(crate) fn report() {
             let mut after: Vec<(String, Sum)> = gaps.after.into_iter().collect();
             after.sort_by_key(|(_, s)| std::cmp::Reverse(s.ticks));
             for (name, s) in after.into_iter().take(3) {
+                let name = reported_work_name(&name, zone_limit.is_some());
                 gap(s, format!("{BETWEEN}: a list the queue had and not begun, after {name}"));
             }
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let heaviest: Vec<String> =
-        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+    let heaviest: Vec<String> = all
+        .iter()
+        .take(zone_limit.unwrap_or(40))
+        .map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})"))
+        .collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
@@ -931,6 +996,14 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    if let Some(zone_limit) = zone_limit {
+        let [[gd, gx, gl, go], [cd, cx, cl, co]] = bucket_ms;
+        tracing::info!(
+            "card work buckets: frames={frames:.0} graphics_draw_ms={gd:.6} graphics_dispatch_ms={gx:.6} \
+             graphics_layer_ms={gl:.6} graphics_other_ms={go:.6} compute_draw_ms={cd:.6} compute_dispatch_ms={cx:.6} \
+             compute_layer_ms={cl:.6} compute_other_ms={co:.6} zone_limit={zone_limit}"
+        );
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -954,6 +1027,7 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
         let programs: Vec<Cow<'static, str>> = p.stages.iter().map(|s| program(s.shader.stage, &s.shader.hash)).collect();
         let text = match (p.compute, programs.is_empty()) {
             (true, true) => "dispatches".to_owned(),
+            (true, false) if times() && report_zone_limit().is_some() => format!("{DISPATCHES}{}", programs.join(" + ")),
             (true, false) => programs.join(" + "),
             (false, true) => "draws".to_owned(),
             (false, false) => format!("{DRAWS}{}", programs.join(" + ")),
@@ -1015,5 +1089,26 @@ mod name_tests {
             "layer: frame generation's copy of the colour without the interface",
         ];
         assert_eq!(names, wanted);
+    }
+}
+
+#[cfg(test)]
+mod work_bucket_tests {
+    use super::*;
+
+    #[test]
+    fn every_timed_name_has_one_bucket_even_for_user_named_shaders() {
+        let cases = [("draws", 0), ("draws: vertex v + pixel p", 0), ("dispatches", 1),
+            ("dispatches: layer: water [compute c]", 1), ("dispatches: draws: alias [compute d]", 1),
+            ("layer: texture uploads", 2), (START, 3), ("new operation", 3)];
+        let mut counts = [0; 4];
+        for (name, kind) in cases {
+            assert_eq!(work_kind(name), kind);
+            counts[work_kind(name)] += 1;
+        }
+        assert_eq!(counts, [2, 3, 1, 2]);
+        assert_eq!(reported_work_name("dispatches: layer: water [compute c]", true), "layer: water [compute c]");
+        assert_eq!(reported_work_name("dispatches: alias [compute c]", false), "dispatches: alias [compute c]");
+        assert_eq!(reported_work_name("draws: vertex v + pixel p", true), "draws: vertex v + pixel p");
     }
 }

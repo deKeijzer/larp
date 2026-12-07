@@ -35,6 +35,113 @@ pub(crate) struct GraphicsState {
     samples: DXGI_SAMPLE_DESC,
 }
 
+/// Compares the complete inputs for two base graphics builds on the same device.
+/// The caller must establish that both requests use the same pipeline variant.
+pub(super) fn promotion_inputs_equal(
+    live: &GraphicsState,
+    cached: &GraphicsState,
+    live_shaders: &[Arc<Shader>],
+    cached_shaders: &[Arc<Shader>],
+) -> bool {
+    // Keep this pattern exhaustive so a new graphics state field requires review.
+    let GraphicsState {
+        blend, sample_mask, rasterizer, depth, depth_bounds, inputs, names,
+        strip_cut, topology, targets, depth_format, samples,
+    } = live;
+    if blend != &cached.blend
+        || sample_mask != &cached.sample_mask
+        || depth != &cached.depth
+        || depth_bounds != &cached.depth_bounds
+        || strip_cut != &cached.strip_cut
+        || topology != &cached.topology
+        || targets != &cached.targets
+        || depth_format != &cached.depth_format
+        || samples != &cached.samples
+        || !same_rasterizer(*rasterizer, cached.rasterizer)
+        || inputs.len() != cached.inputs.len()
+        || inputs.len() != names.len()
+        || cached.inputs.len() != cached.names.len()
+        || names != &cached.names
+        || live_shaders.len() != cached_shaders.len()
+    {
+        return false;
+    }
+    for ((a, name_a), (b, name_b)) in inputs.iter().zip(names).zip(cached.inputs.iter().zip(&cached.names)) {
+        // Each semantic must point into its own state. Compare the owned strings
+        // above, then compare every remaining element field without its address.
+        if a.SemanticName.0 != name_a.as_ptr().cast() || b.SemanticName.0 != name_b.as_ptr().cast() {
+            return false;
+        }
+        let canonical = |e: &D3D12_INPUT_ELEMENT_DESC| D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR::null(),
+            ..*e
+        };
+        if canonical(a) != canonical(b) {
+            return false;
+        }
+    }
+    live_shaders.iter().zip(cached_shaders).all(|(a, b)| {
+        a.stage == b.stage
+            && a.hash == b.hash
+            && (Arc::ptr_eq(a, b) || a.container == b.container)
+    })
+}
+
+fn same_rasterizer(a: D3D12_RASTERIZER_DESC, b: D3D12_RASTERIZER_DESC) -> bool {
+    let exact = |r: D3D12_RASTERIZER_DESC| (
+        r.DepthBiasClamp.to_bits(),
+        r.SlopeScaledDepthBias.to_bits(),
+        D3D12_RASTERIZER_DESC { DepthBiasClamp: 0.0, SlopeScaledDepthBias: 0.0, ..r },
+    );
+    exact(a) == exact(b)
+}
+
+#[cfg(test)]
+mod promotion_tests {
+    use super::*;
+
+    fn with_input(name: &str) -> GraphicsState {
+        let mut g = GraphicsState::default();
+        g.names.push(CString::new(name).unwrap());
+        g.inputs.push(D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(g.names[0].as_ptr().cast()),
+            ..Default::default()
+        });
+        g
+    }
+
+    #[test]
+    fn compares_owned_semantics_and_element_fields() {
+        let a = with_input("POSITION");
+        let mut b = with_input("POSITION");
+        assert!(promotion_inputs_equal(&a, &b, &[], &[]));
+        assert!(!promotion_inputs_equal(&a, &with_input("NORMAL"), &[], &[]));
+        b.inputs[0].AlignedByteOffset = 8;
+        assert!(!promotion_inputs_equal(&a, &b, &[], &[]));
+        b.inputs[0].AlignedByteOffset = 0;
+        b.inputs[0].SemanticName = PCSTR::null();
+        assert!(!promotion_inputs_equal(&a, &b, &[], &[]));
+    }
+
+    #[test]
+    fn compares_float_bits_and_shader_bytes() {
+        let mut a = GraphicsState::default();
+        let mut b = GraphicsState::default();
+        a.rasterizer.DepthBiasClamp = f32::from_bits(0x7fc00001);
+        b.rasterizer.DepthBiasClamp = a.rasterizer.DepthBiasClamp;
+        assert!(promotion_inputs_equal(&a, &b, &[], &[]));
+        b.rasterizer.DepthBiasClamp = f32::from_bits(0x7fc00002);
+        assert!(!promotion_inputs_equal(&a, &b, &[], &[]));
+        let shader = |bytes: &[u8], stage| Arc::new(Shader {
+            stage, hash: "same-short-recorded-key".into(), container: bytes.to_vec(),
+            translated: Default::default(), quad: Default::default(),
+        });
+        assert!(promotion_inputs_equal(&a, &a, &[shader(b"abc", "vertex")], &[shader(b"abc", "vertex")]));
+        assert!(!promotion_inputs_equal(&a, &a, &[shader(b"abc", "vertex")], &[shader(b"abd", "vertex")]));
+        assert!(!promotion_inputs_equal(&a, &a, &[shader(b"abc", "vertex")], &[shader(b"abc", "pixel")]));
+    }
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -352,9 +459,57 @@ pub(crate) struct Stage {
     pub(crate) plan: Plan,
 }
 
+/// Consecutive words of a constants-only block. Each run starts at the
+/// previous run's end; a missing source means the original zero-fill.
+pub(crate) struct ConstantRun {
+    pub(crate) end: u8,
+    pub(crate) source: Option<(u8, u32)>,
+}
+
+impl ConstantRun {
+    pub(crate) fn layout(data: &[larp_shader::emit::UserData], dwords: u32) -> Box<[Self]> {
+        // A D3D12 root signature permits at most 64 DWORDs in total.
+        if !(1..=64).contains(&dwords) || data.is_empty() {
+            return Box::default();
+        }
+        let mut sources = [None; 64];
+        for word in data {
+            if word.root != larp_shader::RootType::Constants || word.index >= dwords {
+                return Box::default();
+            }
+            // Keep overlapping descriptions on the original ordered path.
+            if sources[word.index as usize].replace((word.slot, word.dword)).is_some() {
+                return Box::default();
+            }
+        }
+        let mut runs = Vec::new();
+        let mut begin = 0;
+        while begin < dwords as usize {
+            let first = sources[begin];
+            let mut end = begin + 1;
+            while end < dwords as usize {
+                let contiguous = match (first, sources[end]) {
+                    (None, None) => true,
+                    (Some((slot, offset)), Some((next_slot, next_offset))) => {
+                        slot == next_slot && offset.checked_add((end - begin) as u32) == Some(next_offset)
+                    }
+                    _ => false,
+                };
+                if !contiguous { break; }
+                end += 1;
+            }
+            runs.push(Self { end: end as u8, source: first });
+            begin = end;
+        }
+        runs.into_boxed_slice()
+    }
+}
+
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
+    /// Empty for mixed, absent, or unrepresentable user-data layouts.
+    pub(crate) constant_runs: Box<[ConstantRun]>,
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
@@ -482,6 +637,7 @@ impl Plan {
             })
             .collect();
         Plan {
+            constant_runs: ConstantRun::layout(&host.user_data, host.user_data_dwords()),
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),

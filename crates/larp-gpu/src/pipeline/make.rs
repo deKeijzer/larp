@@ -38,14 +38,26 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+#[path = "idle_build.rs"]
+mod idle_build;
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
+    trace_attempt: AtomicU64,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
+    /// Exact graphics key selected to be live before a draw requests it.
+    retain: bool,
+    /// Set once when a measured, expensive graphics pipeline is registered by the title.
+    live_promoted: AtomicBool,
+    idle_verified: AtomicBool,
+    idle_claim: AtomicBool,
+    /// Last three-second observation bucket, used only while learning a route.
+    observed: AtomicU64,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
     /// It was made with nothing asking for it and released
@@ -61,6 +73,8 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// First verified command-level binding of this exact shared object.
+    bind_observed: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -73,19 +87,47 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 impl Pending {
+    fn trace(&self, event: &'static str, attempt: u64) {
+        super::timeline::record(&self.key, self.kind(), event, crate::frame::current(), attempt);
+    }
+
+    pub(super) fn record_bind(&self, source: &'static str) {
+        if super::timeline::enabled()
+            && !self.bind_observed.load(Ordering::Relaxed)
+            && !self.bind_observed.swap(true, Ordering::Relaxed)
+        {
+            self.trace(source, 0);
+        }
+    }
+
+    // Called only on admission of a new materialization attempt (or a direct build).
+    fn trace_admission(&self, event: &'static str) {
+        let attempt = self.trace_attempt.fetch_add(1, Ordering::Relaxed) + 1;
+        self.trace(event, attempt);
+    }
+
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        let retain = !matches!(shaders.as_slice(), [s] if s.stage == "compute")
+            && super::retained::selected(&key);
         Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            trace_attempt: AtomicU64::new(0),
             made: OnceLock::new(),
             key,
+            retain,
+            live_promoted: AtomicBool::new(false),
+            idle_verified: AtomicBool::new(false),
+            idle_claim: AtomicBool::new(false),
+            observed: AtomicU64::new(0),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            bind_observed: AtomicBool::new(false),
             base: None,
         }
     }
@@ -94,17 +136,25 @@ impl Pending {
     /// (`super::quad_pipeline`): the same shaders and graphics state, and a key
     /// of its own.
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
+        let key = quad_key(&base.key);
         Pending {
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            trace_attempt: AtomicU64::new(0),
             made: OnceLock::new(),
-            key: quad_key(&base.key),
+            retain: super::retained::selected(&key),
+            key,
+            live_promoted: AtomicBool::new(false),
+            idle_verified: AtomicBool::new(false),
+            idle_claim: AtomicBool::new(false),
+            observed: AtomicU64::new(0),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            bind_observed: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -125,15 +175,20 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
+        let attempt = self.trace_attempt.load(Ordering::Relaxed);
+        self.trace("build_start", attempt);
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            let _ = self.made.set(None);
+            if self.made.set(None).is_ok() { self.trace("failed", attempt); }
+            if self.live_promoted.load(Ordering::Acquire) {
+                QUEUE.lock().unwrap_or_else(|e| e.into_inner()).release_failed_charge(self);
+            }
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
             return;
         }
-        let host = || match &self.base {
+        let create_host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
                 let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
@@ -144,6 +199,9 @@ impl Pending {
                 }
                 made
             }
+        };
+        let host = || {
+            if self.key == TRACE_KEY { super::blobs::trace_creation(create_host) } else { create_host() }
         };
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
@@ -166,24 +224,74 @@ impl Pending {
         // shows (dithered clouds flickering).
         let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn;
-        let warming = self.needs_blob_only(keep_resident);
+        let unasked = self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let warming = self.needs_blob_only(keep_resident || self.retain || self.live_promoted.load(Ordering::Acquire));
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
-        if passed {
-            if self.release_if_unasked(keep_resident) {
+        if self.key == TRACE_KEY {
+            tracing::info!(key = %self.key, unasked, warming, passed, usable = made.is_some(), "pipeline: traced warmup or demand result");
+        }
+        // A failed speculative creation must still be retried on actual demand.
+        // The same queue lock closes the race with an arriving first request.
+        let retry_on_request = (self.retain || self.live_promoted.load(Ordering::Acquire)) && unasked && made.is_none();
+        if retry_on_request {
+            tracing::warn!(key = %self.key, "pipeline: early retention failed, retrying on demand");
+        }
+        if passed || retry_on_request {
+            let (released, speculative_retry) = {
+                let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+                let build_now = asked || (passed && self.live_promoted.load(Ordering::Relaxed));
+                if !build_now {
+                    if retry_on_request { queue.release_failed_charge(self); }
+                    self.trace(if passed { "warm_skip" } else { "retry_on_use" }, attempt);
+                    self.warmed.store(true, Ordering::Relaxed);
+                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                }
+                (!build_now, build_now && !asked)
+            };
+            if released {
                 let (lock, done) = &DONE;
                 let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
                 done.notify_all();
                 return;
             }
             made = host();
+            // Promotion may have raced a passed-over warmup. Leave a real first draw
+            // free to retry if this speculative retry also failed.
+            if made.is_none() && speculative_retry {
+                let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                if self.asked.load(Ordering::Relaxed) == u64::MAX {
+                    queue.release_failed_charge(self);
+                    self.trace("retry_on_use", attempt);
+                    self.warmed.store(true, Ordering::Relaxed);
+                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                    drop(queue);
+                    let _held = DONE.0.lock().unwrap_or_else(|e| e.into_inner());
+                    DONE.1.notify_all();
+                    return;
+                }
+                // The first real draw arrived during the speculative driver call.
+                drop(queue);
+                made = host();
+            }
         }
-        if made.is_none() || !self.release_if_unasked(keep_resident) {
+        if made.is_none() || !self.release_if_unasked(keep_resident || self.retain) {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             if (keep_drawn || keep_quad) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
             }
-            let _ = self.made.set(made);
+            let usable = made.is_some();
+            let published = self.made.set(made).is_ok();
+            if published {
+                self.trace(if usable { "ready" } else { "failed" }, attempt);
+                if !usable && self.live_promoted.load(Ordering::Acquire) {
+                    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).release_failed_charge(self);
+                }
+            }
+            if (self.retain || self.live_promoted.load(Ordering::Acquire)) && published {
+                tracing::info!(key = %self.key, usable, "pipeline: selected live object published");
+            }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -212,9 +320,10 @@ impl Pending {
             return false;
         }
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if self.asked.load(Ordering::Relaxed) != u64::MAX {
+        if self.asked.load(Ordering::Relaxed) != u64::MAX || self.live_promoted.load(Ordering::Relaxed) {
             return false;
         }
+        self.trace("warm_release", self.trace_attempt.load(Ordering::Relaxed));
         self.warmed.store(true, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         true
@@ -229,6 +338,15 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
+    fn kind(&self) -> &'static str {
+        if self.base.is_some() {
+            "quad"
+        } else if self.computes() {
+            "compute"
+        } else {
+            "graphics"
+        }
+    }
 
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
@@ -491,16 +609,44 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
-        if let Some(base) = &p.base {
-            // The next start makes the variant with its pipeline ([`listed`]).
-            super::created::note_quad(&base.key);
+    let trace_request = super::retained::trace_requests();
+    let mut first_call = false;
+    let mut learn_from = None;
+    if p.asked.load(Ordering::Relaxed) == u64::MAX {
+        // Sample before advertising this request: first use can race publication.
+        let log_first_use = p.retain || trace_request || p.key == TRACE_KEY || p.live_promoted.load(Ordering::Acquire);
+        let entry_us = crate::host::now_us();
+        let at_entry = p.made.get();
+        let usable_at_entry = at_entry.is_some_and(Option::is_some);
+        if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            first_call = true;
+            idle_build::predict(&p.key);
+            if at_entry.is_none() && (p.graphics.is_some() || p.base.is_some()) && super::learned::enabled() {
+                learn_from = Some(entry_us);
+            }
+            let event = match at_entry {
+                Some(Some(_)) => "first_ready",
+                Some(None) => "first_failed",
+                None => "first_unready",
+            };
+            super::timeline::record_at(entry_us, &p.key, p.kind(), event, frame, 0);
+            if let Some(base) = &p.base {
+                // The next start makes the variant with its pipeline ([`listed`]).
+                super::created::note_quad(&base.key);
+            }
+            if !p.computes() {
+                super::created::note_drawn(&p.key);
+            }
+            if log_first_use {
+                tracing::info!(frame, key = %p.key, kind = p.kind(), selected = p.retain, usable_at_entry, "pipeline: first request");
+            }
         }
-        if !p.computes() {
-            // The next start keeps it resident once made ([`drawn_before`]).
-            super::created::note_drawn(&p.key);
+    }
+    if trace_request {
+        static OBSERVATION_EPOCH: OnceLock<Instant> = OnceLock::new();
+        let bucket = 1 + OBSERVATION_EPOCH.get_or_init(Instant::now).elapsed().as_secs() / 3;
+        if p.observed.load(Ordering::Relaxed) < bucket && p.observed.fetch_max(bucket, Ordering::Relaxed) < bucket {
+            tracing::info!(frame, bucket, key = %p.key, kind = p.kind(), "pipeline: request window");
         }
     }
     if p.made.get().is_none() {
@@ -539,6 +685,26 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
+    let result = p.made.get().and_then(Option::as_ref);
+    if first_call && result.is_some() && p.live_promoted.load(Ordering::Relaxed) && idle_build::running() {
+        // Demand now owns the resident PSO, just as it would without preloading.
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.take_charge(p) {
+            queue.recycled += 1;
+        }
+    }
+    if first_call {
+        let returned_us = crate::host::now_us();
+        super::timeline::record_at(returned_us, &p.key, p.kind(), if result.is_some() { "first_return_usable" } else { "first_return_unusable" }, frame, 0);
+        if let Some(start_us) = learn_from.filter(|_| result.is_some()) {
+            super::learned::observe(&p.key, p.base.as_ref().map(|base| base.key()), returned_us.saturating_sub(start_us));
+        }
+    }
+    result
+}
+
+/// Read-only observation of an already published PSO.
+pub(super) fn published(p: &Pending) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
@@ -742,9 +908,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     let here = claim(p);
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
-        make_here(p);
+        make_here(p, frame);
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+        let _call = SlowPipelineCall::begin(p, frame, "wait_for_completion");
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
@@ -992,7 +1159,47 @@ fn claim(p: &Pending) -> bool {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
+    p.trace("claim_inline", p.trace_attempt.load(Ordering::Relaxed));
     true
+}
+
+/// A slow request on a title thread. The logger timestamps completion.
+struct SlowPipelineCall<'a> {
+    pipeline: &'a Pending,
+    frame: u64,
+    operation: &'static str,
+    started: Instant,
+    threshold: Duration,
+}
+
+impl<'a> SlowPipelineCall<'a> {
+    fn begin(pipeline: &'a Pending, frame: u64, operation: &'static str) -> Option<Self> {
+        static THRESHOLD: OnceLock<Option<Duration>> = OnceLock::new();
+        let threshold = (*THRESHOLD.get_or_init(|| {
+            let ms = std::env::var("LARP_SLOW_PSO_MS").ok()?.trim().parse::<u64>().ok()?;
+            (ms > 0).then(|| Duration::from_millis(ms))
+        }))?;
+        Some(Self { pipeline, frame, operation, started: Instant::now(), threshold })
+    }
+}
+
+impl Drop for SlowPipelineCall<'_> {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed();
+        if elapsed >= self.threshold {
+            // SAFETY: returns the numeric ID of the calling Windows thread.
+            let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            tracing::info!(
+                frame = self.frame,
+                tid,
+                key = %self.pipeline.key(),
+                operation = self.operation,
+                elapsed_us = elapsed.as_micros() as u64,
+                usable = self.pipeline.made.get().is_some_and(Option::is_some),
+                "pipeline: slow title request"
+            );
+        }
+    }
 }
 
 /// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
@@ -1002,9 +1209,12 @@ fn claim(p: &Pending) -> bool {
 ///
 /// Its creation is counted towards the in-play split
 /// ([`super::blobs::in_play`]).
-fn make_here(p: &Pending) {
+fn make_here(p: &Pending, frame: u64) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    super::blobs::in_play(|| p.make());
+    {
+        let _call = SlowPipelineCall::begin(p, frame, "make_inline");
+        super::blobs::in_play(|| p.make());
+    }
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -1068,10 +1278,10 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     }
     let started = Instant::now();
     if !p.computes() && claim(p) {
-        make_here(p);
+        make_here(p, frame);
     } else {
         bump(p);
-        until_made(p, left);
+        until_made(p, left, frame);
     }
     let whole = started.elapsed();
     BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
@@ -1105,7 +1315,8 @@ static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Waits until `p` is made or `left` has passed.
-fn until_made(p: &Pending, left: Duration) {
+fn until_made(p: &Pending, left: Duration, frame: u64) {
+    let _call = SlowPipelineCall::begin(p, frame, "wait_for_completion");
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1119,7 +1330,7 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
+pub(super) fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
@@ -1130,8 +1341,115 @@ static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
+    shared_from(p, "variant")
+}
+
+const TRACE_KEY: &str = "f261d19a751f56c00daf2c9ff19f6aa8";
+
+fn shared_from(p: Pending, origin: &'static str) -> Arc<Pending> {
+    p.trace(origin, 0);
+    let (promote_base, promote_quad) = if origin == "live" && p.graphics.is_some() && !p.computes() {
+        let manual = super::retained::on_live_registration(&p.key);
+        let (learn_base, learn_quad) = super::learned::candidates_for(&p.key);
+        (manual || learn_base, learn_quad || (manual && super::retained::on_live_registration(&quad_key(&p.key))))
+    } else {
+        (false, false)
+    };
+    let promote = promote_base || promote_quad;
+    let (idle_base, idle_quad) = if origin == "live" && p.graphics.is_some() {
+        super::idle_prediction::targets(&p.key)
+    } else { (false, false) };
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    let table = shared.get_or_insert_with(HashMap::new);
+    if p.key != TRACE_KEY && !promote && !idle_base && !idle_quad {
+        return table.entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone();
+    }
+    // Record arrival under the merge lock. Preserve the incoming description for comparison.
+    static ARRIVAL: AtomicU64 = AtomicU64::new(0);
+    let ordinal = ARRIVAL.fetch_add(1, Ordering::Relaxed);
+    let incoming = Arc::new(p);
+    let winner = table.entry(incoming.key.clone()).or_insert_with(|| incoming.clone()).clone();
+    drop(shared);
+    if promote || idle_base || idle_quad {
+        let verified = incoming.graphics.as_deref().zip(winner.graphics.as_deref())
+            .is_some_and(|(live, cached)| super::host::promotion_inputs_equal(
+                live, cached, &incoming.shaders, &winner.shaders,
+            ));
+        if verified {
+            if idle_base { idle_build::register(&winner); }
+            if promote_base {
+                promote_live(&winner);
+            }
+            // The draw path interns quad_of(base) under the same key. Only create
+            // the selected variant, using the canonical, verified base object.
+            if promote_quad || idle_quad {
+                if let Some(quad) = verified_live_quad(&winner) {
+                    if idle_quad { idle_build::register(&quad); }
+                    if promote_quad { promote_live(&quad); }
+                } else {
+                    tracing::warn!(base = %winner.key, "pipeline: quad promotion skipped: base identity mismatch");
+                }
+            }
+        } else {
+            tracing::warn!(key = %winner.key, "pipeline: live promotion skipped: descriptor or shader mismatch");
+        }
+    }
+    if incoming.key != TRACE_KEY { return winner; }
+    let state = |p: &Pending| p.graphics.as_ref().map(|g| g.describe());
+    let incoming_state = state(&incoming);
+    let shaders_equal = incoming.shaders.len() == winner.shaders.len()
+        && incoming.shaders.iter().zip(&winner.shaders)
+            .all(|(a, b)| a.stage == b.stage && (Arc::ptr_eq(a, b) || a.container == b.container));
+    let state_equal = incoming_state == state(&winner);
+    let stages: Vec<_> = incoming.shaders.iter().map(|s| (s.stage, blake3::hash(&s.container).to_hex().to_string())).collect();
+    tracing::info!(key = TRACE_KEY, origin, ordinal, inserted = Arc::ptr_eq(&incoming, &winner),
+        shaders_equal, state_equal, ?stages, ?incoming_state,
+        "pipeline: pre-merge description");
+    winner
+}
+
+fn verified_live_quad(base: &Arc<Pending>) -> Option<Arc<Pending>> {
+    let quad = shared_from(Pending::quad_of(base), "live_quad_preload");
+    if quad.base.as_ref().is_some_and(|parent| Arc::ptr_eq(parent, base)) {
+        Some(quad)
+    } else {
+        None
+    }
+}
+
+/// Reuse the stock object and worker queue. A registration never acts as a draw.
+fn promote_live(p: &Arc<Pending>) {
+    if p.made.get().is_some() || super::skipped_shader(&p.shaders).is_some() || !workers() {
+        return;
+    }
+    if p.asked.load(Ordering::Acquire) != u64::MAX || p.live_promoted.load(Ordering::Acquire) {
+        return;
+    }
+    // DXGI sampling stays outside the shared worker queue lock.
+    let charge = if super::learned_budget::configured() {
+        let Some(token) = super::learned_budget::try_reserve() else {
+            p.trace("preload_budget_skip", 0);
+            return;
+        };
+        Some(token)
+    } else {
+        None
+    };
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.asked.load(Ordering::Acquire) != u64::MAX { return; }
+    let Some(previous) = queue.promote(p) else { return };
+    if let Some(token) = charge {
+        // Published objects are stored in made for the session. Charge them
+        // for that whole lifetime, even after a draw starts using them.
+        queue.charges.push((p.clone(), token));
+        p.trace("preload_admitted", p.trace_attempt.load(Ordering::Relaxed));
+    }
+    if previous == NOT_QUEUED {
+        PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+    AVAILABLE.notify_one();
+    drop(queue);
+    tracing::info!(key = %p.key, previous, "pipeline: promoted at live registration");
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -1152,7 +1470,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
-    let p = shared(p);
+    let p = shared_from(p, "live");
     queue(&p);
     p
 }
@@ -1186,11 +1504,11 @@ fn listed() {
                 without_shader += 1;
                 return;
             };
-            let p = shared(Pending::new(shaders, listed.graphics()));
+            let p = shared_from(Pending::new(shaders, listed.graphics()), "cached");
             queue(&p);
             queued += 1;
-            if p.graphics.is_some() && with_variant.contains(p.key()) {
-                queue(&shared(Pending::quad_of(&p)));
+            if p.graphics.is_some() && (with_variant.contains(p.key()) || super::retained::quad_selected(p.key())) {
+                queue(&shared_from(Pending::quad_of(&p), "cached"));
                 variants += 1;
             }
         });
@@ -1439,9 +1757,9 @@ fn wait(p: &Pending, frame: u64) {
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
         if !p.computes() && claim(p) {
-            make_here(p);
+            make_here(p, frame);
         } else {
-            until_made(p, left);
+            until_made(p, left, frame);
         }
     });
 }
@@ -1452,7 +1770,7 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
-        until_made(p, left);
+        until_made(p, left, frame);
     });
 }
 
@@ -1470,31 +1788,70 @@ struct Queue {
     /// lane in the order queued: largest shaders first took a quarter
     /// longer, 2,164 s against 1,731 s for the whole set made anew.)
     compute_queued: VecDeque<Arc<Pending>>,
+    recycled: usize,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    charges: Vec<(Arc<Pending>, super::learned_budget::Reservation)>,
 }
 
 impl Queue {
     const fn new() -> Self {
         Self {
             compute_queued: VecDeque::new(),
+            recycled: 0,
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            charges: Vec::new(),
         }
+    }
+
+    // Called only when a speculative attempt ends without a resident PSO.
+    fn release_failed_charge(&mut self, p: &Pending) {
+        if self.take_charge(p) && p.idle_claim.load(Ordering::Relaxed) {
+            self.recycled += 1;
+        }
+    }
+
+    fn take_charge(&mut self, p: &Pending) -> bool {
+        let Some(index) = self.charges.iter().position(|(object, _)| std::ptr::eq(object.as_ref(), p)) else { return false };
+        drop(self.charges.swap_remove(index));
+        true
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
+    fn promote(&mut self, p: &Arc<Pending>) -> Option<u8> {
+        if p.made.get().is_some() || p.live_promoted.swap(true, Ordering::AcqRel) { return None; }
+        let previous = p.queue_state.load(Ordering::Relaxed);
+        match previous {
+            NOT_QUEUED => {
+                self.push(p, QUEUED);
+            }
+            // The older entry becomes stale once either entry is claimed.
+            QUEUED => self.queued.push_front(p.clone()),
+            _ => {}
+        }
+        Some(previous)
+    }
+
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
+        if prev == NOT_QUEUED {
+            p.trace_admission(if priority == REQUESTED { "enqueue_demand" } else { "enqueue_background" });
+        } else if priority == REQUESTED {
+            p.trace("bump_demand", p.trace_attempt.load(Ordering::Relaxed));
+        }
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
+        } else if p.retain || p.live_promoted.load(Ordering::Relaxed) {
+            // User-visible requests remain ahead of speculative retained work.
+            self.queued.push_front(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
@@ -1516,6 +1873,7 @@ impl Queue {
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.trace("claim_worker", p.trace_attempt.load(Ordering::Relaxed));
         Some(p)
     }
 }
@@ -1532,6 +1890,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+            p.trace_admission("claim_direct");
+            let _call = (priority == REQUESTED)
+                .then(|| SlowPipelineCall::begin(p, crate::frame::current(), "make_inline"))
+                .flatten();
             p.make();
         }
         return;
@@ -1612,8 +1974,8 @@ fn total_ram_gib() -> Option<u64> {
 }
 
 /// Default pipeline compiler worker count: scaled to CPU threads AND capped by
-/// physical RAM so concurrent D3D12 driver compiles (~400–600 MB working set each)
-/// do not exhaust system memory or thrash the pagefile on 16–32 GiB PCs.
+/// physical RAM so concurrent D3D12 driver compiles (~400â€“600 MB working set each)
+/// do not exhaust system memory or thrash the pagefile on 16â€“32 GiB PCs.
 ///
 /// Measured on 12 threads with 32 GiB, the whole set made anew (83,961
 /// pipelines, the driver's own cache empty): 8 workers 2,104 s and 9.9 GB
@@ -1930,6 +2292,11 @@ mod tests {
             assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), MAKING);
 
             pipeline.asked.store(u64::MAX, Ordering::Relaxed);
+            // A live promotion can arrive while this worker is loading the blob.
+            pipeline.live_promoted.store(true, Ordering::Release);
+            assert!(!pipeline.release_if_unasked(false));
+            assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), MAKING);
+            pipeline.live_promoted.store(false, Ordering::Release);
             assert!(pipeline.release_if_unasked(false));
             assert!(pipeline.warmed.load(Ordering::Relaxed));
             assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
@@ -1954,6 +2321,108 @@ mod tests {
         assert_eq!(flush_limit_s(Some("30")), 30);
         assert_eq!(flush_limit_s(Some("30 ")), 30);
         assert_eq!(flush_limit_s(Some("soon")), PRELOAD_FLUSH_S);
+    }
+
+    #[test]
+    fn promotion_respects_demand_and_cannot_claim_a_pipeline_twice() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (ordinary, selected, demanded) = (new(), new(), new());
+        let mut queue = Queue::new();
+        queue.push(&ordinary, QUEUED);
+        queue.push(&selected, QUEUED);
+        assert_eq!(queue.promote(&selected), Some(QUEUED));
+        assert_eq!(queue.promote(&selected), None);
+        queue.push(&demanded, REQUESTED);
+        for expected in [&demanded, &selected, &ordinary] {
+            assert!(Arc::ptr_eq(&queue.pop().unwrap(), expected));
+        }
+        assert!(queue.pop().is_none());
+        assert_eq!(selected.asked.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn promotion_requeues_warmed_but_never_duplicates_an_active_worker() {
+        let mut queue = Queue::new();
+        let warmed = Arc::new(Pending::new(Vec::new(), None));
+        warmed.warmed.store(true, Ordering::Relaxed);
+        assert_eq!(queue.promote(&warmed), Some(NOT_QUEUED));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &warmed));
+        let active = Arc::new(Pending::new(Vec::new(), None));
+        queue.push(&active, QUEUED);
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &active));
+        assert_eq!(queue.promote(&active), Some(MAKING));
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn traced_pair_reuses_the_draw_objects_and_promotes_both_without_a_request() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.key = "66016438d64e87921ec031d09d6567d1".into();
+        let base = Arc::new(p);
+        assert_eq!(quad_key(&base.key), "3d8a9376802971ebadadac16a903529c");
+        let from_cache = shared_from(Pending::quad_of(&base), "cached");
+        let preloaded = verified_live_quad(&base).unwrap();
+        let from_draw = shared(Pending::quad_of(&base));
+        assert!(Arc::ptr_eq(&preloaded, &from_cache));
+        assert!(Arc::ptr_eq(&preloaded, &from_draw));
+
+        let mut queue = Queue::new();
+        for object in [&base, &preloaded] {
+            object.warmed.store(true, Ordering::Relaxed);
+            assert_eq!(queue.promote(object), Some(NOT_QUEUED));
+            assert_eq!(queue.promote(object), None);
+            assert_eq!(object.asked.load(Ordering::Relaxed), u64::MAX);
+        }
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &preloaded));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &base));
+        assert!(queue.pop().is_none());
+
+        let mut other = Pending::new(Vec::new(), None);
+        other.key = base.key.clone();
+        assert!(verified_live_quad(&Arc::new(other)).is_none());
+    }
+
+    #[test]
+    fn slow_first_use_survives_restart_and_obeys_the_next_runs_capacity() {
+        use std::{env, fs, process::Command};
+        use super::super::learned;
+        const BASE: &str = "123456789abcdef0123456789abcdef0";
+        const FAST: &str = "00000000000000000000000000000003";
+        const CHILD: &str = "CNF_TEST_LEARN_RESTART";
+        if let Ok(mode) = env::var(CHILD) {
+            let _guard = super::super::start_pipeline_learning();
+            match mode.as_str() {
+                "record" => {
+                    learned::observe(BASE, None, 250_000);
+                    learned::observe(&quad_key(BASE), Some(BASE), 500_000);
+                    learned::observe(FAST, None, 99_999);
+                    assert_eq!(learned::candidates_for(BASE), (false, false));
+                }
+                "both" => assert_eq!(learned::candidates_for(BASE), (true, true)),
+                "quad" => assert_eq!(learned::candidates_for(BASE), (false, true)),
+                "zero" => assert_eq!(learned::candidates_for(BASE), (false, false)),
+                _ => panic!("unexpected child mode"),
+            }
+            assert_eq!(learned::candidates_for(FAST), (false, false));
+            return;
+        }
+        let dir = env::temp_dir().join(format!("cnf-learn-restart-{}-{}", std::process::id(), crate::host::now_us()));
+        fs::create_dir(&dir).unwrap();
+        let profile = dir.join("profile.txt");
+        for (mode, budget) in [("record", 16), ("both", 16), ("quad", 8), ("zero", 0)] {
+            let result = Command::new(env::current_exe().unwrap())
+                .args(["--exact", "pipeline::make::tests::slow_first_use_survives_restart_and_obeys_the_next_runs_capacity", "--nocapture"])
+                .env(CHILD, mode)
+                .env("LARP_LEARN_PSO_PROFILE", &profile)
+                .env("LARP_LEARN_PSO_MIN_MS", "100")
+                .env("LARP_LEARN_PSO_BUDGET_MB", budget.to_string())
+                .env_remove("LARP_LIVE_PSO_KEYS")
+                .output().unwrap();
+            assert!(result.status.success(), "{mode}: {} {}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        }
+        fs::remove_file(&profile).unwrap();
+        fs::remove_file(dir.join("profile.txt.lock")).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

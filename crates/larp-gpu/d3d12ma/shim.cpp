@@ -22,6 +22,39 @@
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
+#include "cnf_fit_trace.h"
+
+namespace cnf_fit_trace {
+std::atomic<bool> enabled{false};
+thread_local Totals* active = nullptr;
+static SRWLOCK lock = SRWLOCK_INIT;
+static Totals cumulative;
+
+void publish(const Totals& local) {
+    AcquireSRWLockExclusive(&lock);
+    cumulative.full += local.full;
+    cumulative.repeats += local.repeats;
+    cumulative.ticks += local.ticks;
+    ReleaseSRWLockExclusive(&lock);
+}
+}
+
+// Set once at allocator startup. Snapshots contain cumulative completed pool
+// attempts, and may be read concurrently with other texture allocations.
+extern "C" void larp_failed_fit_trace_enable(int on) {
+    cnf_fit_trace::enabled.store(on != 0, std::memory_order_relaxed);
+}
+extern "C" void larp_failed_fit_trace_snapshot(UINT64* out) {
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    AcquireSRWLockShared(&cnf_fit_trace::lock);
+    const auto counts = cnf_fit_trace::cumulative;
+    ReleaseSRWLockShared(&cnf_fit_trace::lock);
+    out[0] = counts.full;
+    out[1] = counts.repeats;
+    out[2] = counts.ticks;
+    out[3] = static_cast<UINT64>(freq.QuadPart);
+}
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
@@ -113,6 +146,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[on_small ? 2 : target];
+        cnf_fit_trace::Scope observe;
         in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {

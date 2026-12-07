@@ -2315,7 +2315,15 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
             l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
+            crate::dispatch_deps::ordering_boundary(l);
+            let trace = if crate::dispatch_deps::sampled(l) {
+                let accesses = vec![as_trace_access(source, 1), as_trace_access(dest, 2)];
+                crate::dispatch_deps::begin(l, "as_copy", 0, accesses, AS_TRACE_UNKNOWN)
+            } else {
+                None
+            };
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+            crate::dispatch_deps::end(l, trace);
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
@@ -2945,6 +2953,15 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     }
 }
 
+// Acceleration structures use their own logical-address namespace in the trace.
+// One byte denotes an exact identity, not the physical extent of the structure.
+// Host aliasing, dynamic buffers and transitive structure inputs remain unknown.
+const AS_TRACE_UNKNOWN: u32 = 1 | 4 | 16;
+
+fn as_trace_access(title: u64, mode: u8) -> crate::dispatch_deps::Access {
+    crate::dispatch_deps::Access { object: 1, start: title, len: 1, mode }
+}
+
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
@@ -3362,6 +3379,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
+    crate::dispatch_deps::ordering_boundary(l);
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3374,7 +3392,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
+        for ((desc, job_index, slot), at) in descs.iter_mut().zip(&scratch_at) {
             desc.ScratchAccelerationStructureData = match *at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
@@ -3383,9 +3401,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
+            let trace = if crate::dispatch_deps::sampled(l) {
+                let job = &jobs[*job_index];
+                let kind = if job.top { "tlas_build" } else { "blas_build" };
+                let mode = if desc.SourceAccelerationStructureData == 0 { 2 } else { 3 };
+                // Geometry, instance traversal, postbuild writes and scratch are not enumerated.
+                crate::dispatch_deps::begin(l, kind, 0, vec![as_trace_access(job.dest, mode)], AS_TRACE_UNKNOWN)
+            } else {
+                None
+            };
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            crate::dispatch_deps::end(l, trace);
         }
         l4.ResourceBarrier(&[uav_barrier()]);
+        crate::dispatch_deps::ordering_boundary(l);
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);

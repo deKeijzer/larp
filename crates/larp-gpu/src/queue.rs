@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
+mod present_spike;
+pub(crate) use present_spike::timestamp_us as trace_timestamp_us;
+
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
         0x0ec870a6,
@@ -686,10 +689,14 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    let request_at = crate::list_handoff::now();
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        if crate::list_handoff::enabled() {
+            for &list in lists { crate::list::handoff_requested(list, request_at); }
+        }
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
@@ -1001,6 +1008,7 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    let mut spike = present_spike::Trace::begin();
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
@@ -1031,7 +1039,10 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
-    release_held_at_present(crate::host::late());
+    let late = crate::host::late();
+    if let Some(trace) = &mut spike { trace.begin_release(); }
+    release_held_at_present(late);
+    if let Some(trace) = &mut spike { trace.end_release(); }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1101,13 +1112,16 @@ extern "system" fn present(
             .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
         let reflex = crate::reflex::present_begin();
+        if let Some(trace) = &mut spike { trace.begin_host(); }
         let shown = host.present(&texture, &over, frame);
+        if let Some(trace) = &mut spike { trace.end_host(); }
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
+    if let Some(trace) = &mut spike { trace.begin_tail_without_host(); }
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
@@ -1116,6 +1130,9 @@ extern "system" fn present(
     }
     // The profiler's frame: from present to present.
     larp_tracy::frame_mark();
+    drop(_timed);
+    drop(_zones);
+    if let Some(trace) = spike { trace.finish(frame); }
     S_OK
 }
 /// Diagnostics: logs a presented frame that is black after one that was

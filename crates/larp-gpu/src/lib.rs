@@ -16,6 +16,17 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod submission_phases;
+mod list_handoff;
+mod present_phases;
+mod dispatch_deps;
+pub mod record_job;
+pub fn start_list_handoff_trace() -> (impl Drop, impl Drop) {
+    (list_handoff::start(), dispatch_deps::start())
+}
+pub fn start_present_phases_trace() -> impl Drop {
+    present_phases::start()
+}
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -70,6 +81,8 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod draw_constant_stats;
+mod table_list_stats;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;

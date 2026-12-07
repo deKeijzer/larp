@@ -11,6 +11,7 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
+pub(crate) mod copy_memo_trace;
 #[cfg(test)]
 mod read_tests;
 pub(crate) mod stage;
@@ -1478,6 +1479,17 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     view_at(i, generation)
+}
+
+/// A sampled observer must not follow an arbitrary index computed by the
+/// title past the end of its bound heap. Read the same striped record as the
+/// renderer, but only when both the table and its entry belong to this heap.
+pub(crate) fn trace_table_view(table: u64, entry: u32) -> Option<View> {
+    let (heap, first) = shader_slot(table)?;
+    if heap.samplers() || heap.handle(first) != Some(table) {
+        return None;
+    }
+    view(heap.handle(first.checked_add(entry)?)?)
 }
 
 /// The address in the record words `i` and `generation`, if they name a

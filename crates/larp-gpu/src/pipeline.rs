@@ -546,6 +546,30 @@ struct Pipeline {
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
+/// An initial PSO on list creation/reset was previously stored as an opaque
+/// address. Trace it only when that address identifies a live local object.
+/// A weak reference neither pins the PSO nor requires reading title memory.
+static BIND_OBJECTS: std::sync::LazyLock<std::sync::RwLock<HashMap<usize, std::sync::Weak<make::Pending>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn record_initial_bind(this: This, source: &'static str) {
+    if this.is_null() || !timeline::enabled() { return; }
+    // Skip a contended lookup rather than stall a command recorder.
+    if let Ok(objects) = BIND_OBJECTS.try_read()
+        && let Some(p) = objects.get(&(this as usize)).and_then(std::sync::Weak::upgrade)
+    {
+        p.record_bind(source);
+    }
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        if timeline::enabled() {
+            BIND_OBJECTS.write().unwrap_or_else(|e| e.into_inner()).remove(&(self as *const Self as usize));
+        }
+    }
+}
+
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
 
@@ -564,6 +588,7 @@ pub(crate) fn bound(this: This) {
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    p.host.record_bind("bind_explicit");
     let frame = crate::frame::current();
     for shader in &p.shaders {
         tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "pipeline: first bind");
@@ -578,6 +603,18 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// The already bound base or quad variant. Sampling must not call `ready`,
+/// request a variant, update the learner, or wait for a compiler worker.
+pub(crate) fn recorded_pipeline<'a>(this: This, bound: usize) -> Option<&'a host::HostPipeline> {
+    use windows::core::Interface;
+    if this.is_null() || bound == 0 { return None; }
+    let p = pipeline(this);
+    std::iter::once(&p.host)
+        .chain(p.quad.get())
+        .filter_map(|pending| make::published(pending))
+        .find(|p| p.pso.as_raw() as usize == bound)
 }
 
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
@@ -754,6 +791,10 @@ fn hand_out(
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
+    if timeline::enabled() {
+        BIND_OBJECTS.write().unwrap_or_else(|e| e.into_inner())
+            .insert((&*pipeline as *const Pipeline) as usize, Arc::downgrade(&pipeline.host));
+    }
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
 
@@ -950,8 +991,27 @@ mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
+mod learned;
+mod idle_prediction;
+mod learned_budget;
 mod make;
 pub(crate) mod samplers;
+mod retained;
+mod timeline;
+pub use timeline::{PipelineTraceGuard, start_pipeline_trace};
+
+pub struct PipelineLearningGuard(());
+
+pub fn start_pipeline_learning() -> PipelineLearningGuard {
+    learned::initialize();
+    PipelineLearningGuard(())
+}
+
+impl Drop for PipelineLearningGuard {
+    fn drop(&mut self) {
+        learned::shutdown();
+    }
+}
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.

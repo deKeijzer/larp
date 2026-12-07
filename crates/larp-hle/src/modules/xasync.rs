@@ -69,6 +69,7 @@ impl Mode {
 struct Task {
     context: usize,
     callback: usize,
+    trace: larp_gpu::record_job::Job,
 }
 
 impl Task {
@@ -76,13 +77,14 @@ impl Task {
         Task {
             context: context as usize,
             callback: callback as usize,
+            trace: Default::default(),
         }
     }
 
     fn run(self, canceled: bool) {
         // SAFETY: built from a `Callback` in `new`.
         let callback: Callback = unsafe { std::mem::transmute(self.callback) };
-        callback(self.context as *mut c_void, canceled);
+        self.trace.dispatch(canceled, || callback(self.context as *mut c_void, canceled));
     }
 }
 
@@ -118,12 +120,14 @@ impl Port {
         port
     }
 
-    fn submit(&self, task: Task, terminated: &AtomicBool) -> bool {
+    fn submit(&self, mut task: Task, terminated: &AtomicBool) -> bool {
         match self.mode {
             Mode::Immediate => {
                 if terminated.load(Ordering::Acquire) {
                     return false;
                 }
+                task.trace.published(4);
+                task.trace.claimed();
                 task.run(false);
                 true
             }
@@ -139,6 +143,7 @@ impl Port {
                 if terminated.load(Ordering::Acquire) {
                     return false;
                 }
+                task.trace.published(if self.mode == Mode::Manual { 1 } else { 3 });
                 tasks.push_back(task);
                 drop(tasks);
                 self.ready.notify_one();
@@ -163,7 +168,9 @@ impl Port {
                 .unwrap_or_else(|e| e.into_inner())
                 .0
         };
-        tasks.pop_front()
+        let mut task = tasks.pop_front();
+        if let Some(task) = &mut task { task.trace.claimed(); }
+        task
     }
 }
 
@@ -185,6 +192,7 @@ impl Pool {
     fn submit(&'static self, task: Task) {
         let mut state = lock(&self.state);
         state.0.push_back(task);
+        state.0.back_mut().unwrap().trace.published(2);
         if state.0.len() > state.1 {
             std::thread::spawn(move || {
                 larp_tracy::thread_name("xasync: worker");
@@ -204,7 +212,8 @@ impl Pool {
                 state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
                 state.1 -= 1;
             }
-            let task = state.0.pop_front();
+            let mut task = state.0.pop_front();
+            if let Some(task) = &mut task { task.trace.claimed(); }
             drop(state);
             if let Some(task) = task {
                 task.run(false);

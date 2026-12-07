@@ -59,6 +59,10 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_failed_fit_trace_enable(enabled: i32);
+    // Cumulative exhausted TLSF searches, repeated exhausted searches,
+    // QPC ticks spent in the repeated searches, QPC frequency in Hz.
+    fn larp_failed_fit_trace_snapshot(out: *mut u64);
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -75,9 +79,51 @@ unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
+fn failed_fit_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var_os("LARP_TRACE_FAILED_FITS").is_some_and(|v| v == "1");
+        if enabled {
+            // SAFETY: enables process-wide atomic diagnostic counters only.
+            unsafe { larp_failed_fit_trace_enable(1) };
+            tracing::info!("texheap: TLSF failed-fit observer enabled");
+        }
+        enabled
+    })
+}
+
+/// Exhaustive block-local searches since the previous frame-meter report.
+/// A repeat matched the preceding failure on an unchanged block; its time
+/// is included in full allocation time, not additional to it.
+pub(crate) fn failed_fit_line(frames: u32) {
+    if !failed_fit_trace_enabled() { return; }
+    static PREVIOUS: std::sync::Mutex<[u64; 3]> = std::sync::Mutex::new([0; 3]);
+    let mut snapshot = [0u64; 4];
+    let delta = {
+        let mut previous = PREVIOUS.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the C function writes exactly four u64 values and retains no pointer.
+        unsafe { larp_failed_fit_trace_snapshot(snapshot.as_mut_ptr()) };
+        let delta: [u64; 3] = std::array::from_fn(|i| snapshot[i].wrapping_sub(previous[i]));
+        previous.copy_from_slice(&snapshot[..3]);
+        delta
+    };
+    let [full_failed_searches, repeated_failed_searches, repeat_search_ticks] = delta;
+    let qpc_hz = snapshot[3];
+    let repeat_search_ms = (qpc_hz != 0).then(|| repeat_search_ticks as f64 * 1000.0 / qpc_hz as f64);
+    let allocator_state = match ALLOCATOR.get() {
+        None => "pending",
+        Some(None) => "unavailable",
+        Some(Some(_)) => "ready",
+    };
+    tracing::info!(frames, allocator_state, full_failed_searches, repeated_failed_searches,
+        repeat_search_ticks, qpc_hz, repeat_search_ms,
+        "texheap: TLSF failed-fit window");
+}
+
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
+            failed_fit_trace_enabled();
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
             let made = unsafe {

@@ -21,6 +21,7 @@
 //
 
 #include "D3D12MemAlloc.h"
+#include "cnf_fit_trace.h"
 
 #include <combaseapi.h>
 #include <mutex>
@@ -4669,6 +4670,9 @@ private:
         };
     };
     
+    // Most recent exhaustive failed default search. These fields are under
+    // the same external synchronization as the block's free lists.
+    UINT64 m_CnfFailedSize = 0, m_CnfFailedAlignment = 0;
     size_t m_AllocCount = 0;
     // Total number of free blocks besides null block
     size_t m_BlocksFreeCount = 0;
@@ -4721,6 +4725,7 @@ BlockMetadata_TLSF::~BlockMetadata_TLSF()
 
 void BlockMetadata_TLSF::Init(UINT64 size)
 {
+    m_CnfFailedSize = 0;
     BlockMetadata::Init(size);
 
     m_NullBlock = m_BlockAllocator.Alloc();
@@ -4863,6 +4868,12 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     if (m_BlocksFreeCount == 0)
         return CheckBlock(*m_NullBlock, m_ListsCount, allocSize, allocAlignment, pAllocationRequest);
 
+    // A matching previous failure starts a timer only. Every probe of every
+    // search still follows the allocator's original path.
+    const bool track = strategy == 0 && !upperAddress && cnf_fit_trace::active;
+    const bool repeat = track && m_CnfFailedSize == allocSize && m_CnfFailedAlignment == allocAlignment;
+    const UINT64 started = repeat ? cnf_fit_trace::now() : 0;
+
     // Round up to the next block
     UINT64 sizeForNextList = allocSize;
     UINT16 smallSizeStep = SMALL_BUFFER_SIZE / (IsVirtual() ? 1 << SECOND_LEVEL_INDEX : 4);
@@ -4997,6 +5008,15 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     }
 
     // No more memory sadly
+    if (track) {
+        ++cnf_fit_trace::active->full;
+        if (repeat) {
+            ++cnf_fit_trace::active->repeats;
+            cnf_fit_trace::active->ticks += cnf_fit_trace::now() - started;
+        }
+        m_CnfFailedSize = allocSize;
+        m_CnfFailedAlignment = allocAlignment;
+    }
     return false;
 }
 
@@ -5006,6 +5026,7 @@ void BlockMetadata_TLSF::Alloc(
     void* privateData)
 {
     // Get block and pop it from the free list
+    m_CnfFailedSize = 0;
     Block* currentBlock = (Block*)request.allocHandle;
     UINT64 offset = request.algorithmData;
     D3D12MA_ASSERT(currentBlock != NULL);
@@ -5120,6 +5141,7 @@ void BlockMetadata_TLSF::Alloc(
 
 void BlockMetadata_TLSF::Free(AllocHandle allocHandle)
 {
+    m_CnfFailedSize = 0;
     Block* block = (Block*)allocHandle;
     Block* next = block->nextPhysical;
     D3D12MA_ASSERT(!block->IsFree() && "Block is already free!");
@@ -5155,6 +5177,7 @@ void BlockMetadata_TLSF::Free(AllocHandle allocHandle)
 
 void BlockMetadata_TLSF::Clear()
 {
+    m_CnfFailedSize = 0;
     m_AllocCount = 0;
     m_BlocksFreeCount = 0;
     m_BlocksFreeSize = 0;
@@ -5219,6 +5242,7 @@ void* BlockMetadata_TLSF::GetAllocationPrivateData(AllocHandle allocHandle) cons
 
 void BlockMetadata_TLSF::SetAllocationPrivateData(AllocHandle allocHandle, void* privateData)
 {
+    m_CnfFailedSize = 0;
     Block* block = (Block*)allocHandle;
     D3D12MA_ASSERT(!block->IsFree() && "Trying to set user data for not allocated block!");
     block->PrivateData() = privateData;
@@ -5432,6 +5456,7 @@ bool BlockMetadata_TLSF::CheckBlock(
     // Place block at the start of list if it's normal block
     if (listIndex != m_ListsCount && block.PrevFree())
     {
+        m_CnfFailedSize = 0;
         block.PrevFree()->NextFree() = block.NextFree();
         if (block.NextFree())
             block.NextFree()->PrevFree() = block.PrevFree();

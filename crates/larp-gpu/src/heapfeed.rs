@@ -51,6 +51,7 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1537,6 +1538,7 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    overwritten_line(frames);
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -1546,51 +1548,117 @@ pub(crate) fn line(frames: f64) {
 /// upload piece also begins where that copy's ends), within [`LIE_NEAR`]
 /// bytes behind it and those bytes, within [`LIE_CLOSE`] and those bytes,
 /// and further.
-static LIE: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+#[derive(Default)]
+struct LayoutWindow {
+    eligible_batches: u64,
+    eligible_writes: u64,
+    counts: [u64; 10],
+    diagnostic_ns: u64,
+}
+
+static LIE: std::sync::LazyLock<Mutex<LayoutWindow>> = std::sync::LazyLock::new(Default::default);
 const LIE_NEAR: u64 = 64;
 const LIE_CLOSE: u64 = 4096;
+
+fn layout_sample_every() -> Option<u32> {
+    static EVERY: OnceLock<Option<u32>> = OnceLock::new();
+    *EVERY.get_or_init(|| std::env::var("LARP_HEAP_LAYOUT_SAMPLE_EVERY")
+        .ok()?.parse::<u32>().ok().filter(|&n| n > 0))
+}
+
+// Select one batch per block. Mix the block number so periodic workloads
+// don't always expose the same submission slot to the layout reporter.
+fn sample_layout_at(index: u64, every: u32) -> bool {
+    let stride = u64::from(every);
+    let mut block = (index / stride).wrapping_add(0x9e3779b97f4a7c15);
+    block = (block ^ (block >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    block = (block ^ (block >> 27)).wrapping_mul(0x94d049bb133111eb);
+    index % stride == (block ^ (block >> 31)) % stride
+}
+
+fn sample_layout() -> bool {
+    static INDEX: AtomicU64 = AtomicU64::new(0);
+    let every = layout_sample_every().unwrap_or(1);
+    every == 1 || sample_layout_at(INDEX.fetch_add(1, Ordering::Relaxed), every)
+}
+
+#[cfg(test)]
+#[test]
+fn layout_sampler_varies_the_observed_submission_slot() {
+    for every in [1, 3, 16, 63] {
+        let stride = u64::from(every);
+        let mut seen = vec![false; every as usize];
+        for block in 0..512 {
+            let mut slots = (0..stride).filter(|&slot| sample_layout_at(block * stride + slot, every));
+            let slot = slots.next().expect("one sample in each full block");
+            assert!(slots.next().is_none());
+            seen[slot as usize] = true;
+        }
+        assert!(seen.iter().all(|&sampled| sampled));
+    }
+}
+
+fn record_layout(writes: u64, counts: [u64; 10], diagnostic_ns: u64) {
+    let mut w = LIE.lock().unwrap_or_else(|e| e.into_inner());
+    w.eligible_batches += 1;
+    w.eligible_writes += writes;
+    w.diagnostic_ns += diagnostic_ns;
+    for (total, count) in w.counts.iter_mut().zip(counts) { *total += count; }
+}
 
 /// Counts how the copies of one send lie in the card buffer ([`LIE`]), for
 /// what fewer and larger copies could be: copies that touch are one copy
 /// if their upload pieces touch as well; copies with a gap between are one
 /// only by a copy that writes the gap too.
-fn lie(queued: &[Queued]) {
+fn lie(queued: &[Queued]) -> [u64; 10] {
     let mut order: Vec<&Queued> = queued.iter().collect();
     order.sort_unstable_by_key(|q| q.at);
+    lie_sorted(order.into_iter())
+}
+
+fn lie_sorted<'a>(order: impl ExactSizeIterator<Item = &'a Queued>) -> [u64; 10] {
     let mut counts = [0u64; 10];
     (counts[0], counts[1]) = (1, order.len() as u64);
     // The copy before that reaches furthest.
     let mut reach: Option<&Queued> = None;
     for q in order {
         if let Some(r) = reach {
-            let end = r.at + r.len;
+            let end = r.at.saturating_add(r.len);
             match q.at.checked_sub(end) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    counts[4] += u64::from(q.buffer == r.buffer && r.offset.checked_add(r.len) == Some(q.offset));
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
                 Some(_) => counts[9] += 1,
             }
-            if q.at + q.len <= end {
+            if q.at.saturating_add(q.len) <= end {
                 continue;
             }
         }
         reach = Some(q);
     }
-    for (sum, n) in LIE.iter().zip(counts) {
-        sum.fetch_add(n, Ordering::Relaxed);
-    }
+    counts
 }
 
 /// Behind [`line`], where sends were counted ([`lie`]).
 fn lie_line(frames: f64) {
-    let c = LIE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
-    if c[0] == 0.0 {
-        return;
+    let w = std::mem::take(&mut *LIE.lock().unwrap_or_else(|e| e.into_inner()));
+    if w.eligible_batches == 0 { return; }
+    if let Some(every) = layout_sample_every() {
+        let c = w.counts;
+        tracing::info!(frames = frames as u64, sample_every = every, eligible_batches = w.eligible_batches,
+            eligible_writes = w.eligible_writes, sampled_batches = c[0], sampled_writes = c[1],
+            overlap = c[2], adjacent = c[3], adjacent_source_too = c[4], near = c[5], near_gap_bytes = c[6],
+            close = c[7], close_gap_bytes = c[8], distant = c[9], diagnostic_only_ns = w.diagnostic_ns,
+            "heapfeed: sampled upload layout");
+        // Partial samples are raw measurements; the legacy message is an
+        // exact per-frame total and is only valid with full coverage.
+        if every > 1 { return; }
     }
+    let c = w.counts.map(|n| n as f64 / frames);
     tracing::info!(
         "the fed graphics heap's copies by where they lie (LARP_CARD_TIMES), per frame: {:.1} sends of {:.1} copies; sorted by where they go in their send, each against the furthest byte those before it reach: {:.1} begin          before it, {:.1} at it ({:.1} of them with their upload pieces touching too), {:.1} within {LIE_NEAR} bytes          behind it ({:.0} bytes between), {:.1} within {LIE_CLOSE} ({:.1} KB between), {:.1} further; the first of          each send and those further make {:.1} blocks",
         c[0],
@@ -1607,6 +1675,411 @@ fn lie_line(frames: f64) {
     );
 }
 
+fn skip_overwritten() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SKIP_OVERWRITTEN_HEAP_WRITES").is_some_and(|v| v == "1"))
+}
+
+#[derive(Default)]
+struct FilterCounts {
+    input_writes: u64,
+    input_bytes: u64,
+    skipped_writes: u64,
+    skipped_bytes: u64,
+    invalid_bounds: bool,
+}
+
+/// Returns true when a single interval in the union already covers the whole
+/// write. Otherwise add it and merge all touching intervals. Each removed
+/// interval was inserted once: a pass costs O(n log n), even for a wide write
+/// following many disjoint intervals in the reverse scan.
+fn covered_or_insert(covered: &mut BTreeMap<u64, u64>, mut start: u64, mut end: u64) -> bool {
+    if let Some((&left, &reach)) = covered.range(..=start).next_back() {
+        if reach >= end {
+            return true;
+        }
+        if reach >= start {
+            covered.remove(&left);
+            start = left;
+        }
+    }
+    while let Some((&next, &reach)) = covered.range(start..=end).next() {
+        covered.remove(&next);
+        end = end.max(reach);
+    }
+    covered.insert(start, end);
+    false
+}
+
+#[derive(Clone, Copy)]
+struct WriteSpan {
+    start: u64,
+    end: u64,
+    index: usize,
+}
+
+// Dense rewrites can stay in a small sorted union on the stack. When it
+// fills, abandon the partial result and use the address sweep for the batch.
+fn small_union(spans: &[WriteSpan], keep: &mut [u8]) -> bool {
+    const LIMIT: usize = 12;
+    let mut parts = [(0u64, 0u64); LIMIT];
+    let mut n = 0;
+    for s in spans.iter().rev() {
+        if s.start == s.end {
+            keep[s.index] = 1;
+            continue;
+        }
+        let first = parts[..n].partition_point(|&(_, end)| end < s.start);
+        if first < n && parts[first].0 <= s.start && parts[first].1 >= s.end {
+            continue;
+        }
+        keep[s.index] = 1;
+        let mut after = first;
+        while after < n && parts[after].0 <= s.end { after += 1; }
+        if first == after {
+            if n == LIMIT { return false; }
+            parts.copy_within(first..n, first + 1);
+            parts[first] = (s.start, s.end);
+            n += 1;
+        } else {
+            parts[first] = (s.start.min(parts[first].0), s.end.max(parts[after - 1].1));
+            if after > first + 1 {
+                parts.copy_within(after..n, first + 1);
+                n -= after - first - 1;
+            }
+        }
+    }
+    true
+}
+
+/// Between consecutive starts, the greatest original index still covering
+/// the cursor wins. When that write ends, the next greatest may be exposed.
+fn reveal_until(
+    active: &mut std::collections::BinaryHeap<(usize, u64)>,
+    keep: &mut [u8],
+    mut cursor: u64,
+    next: u64,
+) {
+    while cursor < next {
+        let Some(&(index, end)) = active.peek() else { break };
+        if end > cursor {
+            keep[index] = 1;
+            if end >= next { break; }
+            cursor = end;
+        }
+        active.pop();
+    }
+}
+
+fn sweep_sorted(spans: &[WriteSpan], keep: &mut [u8]) {
+    keep.fill(0);
+    let mut active = std::collections::BinaryHeap::new();
+    let mut i = 0;
+    while i < spans.len() {
+        let first = spans[i];
+        i += 1;
+        // Isolated ranges need no heap operations. Keep zero-length operations
+        // exactly as submitted, even inside another write.
+        if first.start == first.end || spans.get(i).is_none_or(|next| next.start >= first.end) {
+            keep[first.index] = 1;
+            continue;
+        }
+        let mut cursor = first.start;
+        let mut reach = first.end;
+        active.push((first.index, first.end));
+        while i < spans.len() && spans[i].start < reach {
+            let s = spans[i];
+            reveal_until(&mut active, keep, cursor, s.start);
+            cursor = s.start;
+            if s.end == s.start {
+                keep[s.index] = 1;
+            } else {
+                active.push((s.index, s.end));
+                reach = reach.max(s.end);
+            }
+            i += 1;
+        }
+        reveal_until(&mut active, keep, cursor, reach);
+        active.clear();
+    }
+}
+
+#[derive(Default)]
+struct FilterSample {
+    // Optional original-address ordering translated to compacted send indices.
+    planner_order: Option<Vec<usize>>,
+    extract_ns: u64,
+    order_ns: u64,
+    visibility_ns: u64,
+    compact_ns: u64,
+    verified: bool,
+    mismatch: bool,
+    verify_ns: u64,
+    diagnostic_only_ns: u64,
+    layout_counts: [u64; 10],
+}
+
+fn ns(start: std::time::Instant) -> u64 {
+    start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+fn phase_ns(start: Option<std::time::Instant>) -> u64 {
+    start.map_or(0, ns)
+}
+
+// Independent reference: the previous reverse tree-union policy.
+fn reference_keep<T>(writes: &[T], range: &impl Fn(&T) -> (u64, u64, u64)) -> Vec<u8> {
+    let mut tree = BTreeMap::new();
+    let mut keep = vec![1; writes.len()];
+    for (i, write) in writes.iter().enumerate().rev() {
+        let (start, _, len) = range(write);
+        if len != 0 && covered_or_insert(&mut tree, start, start + len) {
+            keep[i] = 0;
+        }
+    }
+    keep
+}
+
+/// A batch consists solely of upload snapshots targeting one fed buffer; no
+/// in-batch reader can observe a fully overwritten write. Scratch contains
+/// offsets and original ordinals, never cloned resources.
+fn select_overwrites<T>(
+    writes: &mut Vec<T>,
+    range: impl Fn(&T) -> (u64, u64, u64),
+    geometry: Option<fn(&[T], &[WriteSpan]) -> [u64; 10]>,
+    sample: bool,
+    verify: bool,
+    reuse_plan: bool,
+) -> (FilterCounts, FilterSample) {
+    use std::time::Instant;
+    let mut counts = FilterCounts { input_writes: writes.len() as u64, ..Default::default() };
+    let mut times = FilterSample::default();
+    let phase = sample.then(Instant::now);
+    let mut spans = Vec::with_capacity(writes.len());
+    for (index, write) in writes.iter().enumerate() {
+        let (start, source, len) = range(write);
+        counts.input_bytes = counts.input_bytes.saturating_add(len);
+        let end = start.checked_add(len);
+        counts.invalid_bounds |= end.is_none() || source.checked_add(len).is_none();
+        spans.push(WriteSpan { start, end: end.unwrap_or(u64::MAX), index });
+    }
+    times.extract_ns = phase_ns(phase);
+    let phase = sample.then(Instant::now);
+    let mut keep = vec![0; writes.len()];
+    let valid = !counts.invalid_bounds;
+    let small = valid && small_union(&spans, &mut keep);
+    times.visibility_ns = phase_ns(phase);
+    let sweep = valid && !small;
+    if sweep || geometry.is_some() {
+        let phase = (sample || !sweep).then(Instant::now);
+        spans.sort_unstable_by_key(|s| s.start);
+        let elapsed = phase_ns(phase);
+        if sweep {
+            times.order_ns = elapsed;
+        } else {
+            // Diagnostics alone requested a sort. Exclude it from filter time.
+            times.diagnostic_only_ns = elapsed;
+        }
+        if let Some(report) = geometry {
+            let started = Instant::now();
+            times.layout_counts = report(writes, &spans);
+            times.diagnostic_only_ns += ns(started);
+        }
+    }
+    if !valid { return (counts, times); } // Entire batch passes through.
+    if sweep {
+        let phase = sample.then(Instant::now);
+        sweep_sorted(&spans, &mut keep);
+        times.visibility_ns += phase_ns(phase);
+    }
+    if verify {
+        let started = Instant::now();
+        let reference = reference_keep(writes, &range);
+        times.verified = true;
+        if keep != reference {
+            keep = reference;
+            times.mismatch = true;
+        }
+        times.verify_ns = ns(started);
+    }
+    let phase = sample.then(Instant::now);
+    counts.skipped_writes = keep.iter().filter(|&&v| v == 0).count() as u64;
+    // Only reuse a sort the filter itself needed. Small batches, invalid
+    // bounds, and empty spans retain the ordinary planner's exact path.
+    if reuse_plan && sweep && spans.len() >= 256 && spans.iter().all(|s| s.start < s.end) {
+        let mut next = 0usize;
+        let compact: Vec<_> = keep.iter().map(|&retained| {
+            let index = next;
+            next += usize::from(retained);
+            index
+        }).collect();
+        times.planner_order = Some(spans.iter()
+            .filter(|s| keep[s.index] != 0)
+            .map(|s| compact[s.index])
+            .collect());
+    }
+    if counts.skipped_writes != 0 {
+        let mut i = 0;
+        writes.retain(|w| {
+            let survives = keep[i] != 0;
+            i += 1;
+            if !survives { counts.skipped_bytes = counts.skipped_bytes.saturating_add(range(w).2); }
+            survives
+        });
+    }
+    times.compact_ns = phase_ns(phase);
+    (counts, times)
+}
+
+#[cfg(test)]
+fn remove_overwritten<T>(writes: &mut Vec<T>, range: impl Fn(&T) -> (u64, u64, u64)) -> FilterCounts {
+    select_overwrites(writes, range, None, false, false, false).0
+}
+
+#[cfg(test)]
+pub(crate) fn filter_planner_fixture(writes: &mut Vec<(u64, u64, u64)>, reuse: bool) -> Option<Vec<usize>> {
+    select_overwrites(writes, |w| *w, None, false, false, reuse).1.planner_order
+}
+#[cfg(test)]
+#[test]
+fn fragmented_sweep_preserves_every_last_writer() {
+    for seed in 1..=24 {
+        let mut state = seed as u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut batch = Vec::new();
+        for index in 0..300 {
+            let start = next() % 2048;
+            let len = next() % 128;
+            batch.push((start, index as u64 * 256, len, index));
+        }
+        // These final disjoint writes force the reverse inline union to fill.
+        for i in 0..32 {
+            batch.push((i * 64, 0, 3, 300 + i as usize));
+        }
+        let mut final_writer = [usize::MAX; 2304];
+        for &(at, _, len, index) in &batch {
+            final_writer[at as usize..(at + len) as usize].fill(index);
+        }
+        let mut survives = vec![false; batch.len()];
+        for &index in &final_writer {
+            if index != usize::MAX { survives[index] = true; }
+        }
+        let want: Vec<_> = batch.iter().copied()
+            .filter(|&(_, _, len, index)| len == 0 || survives[index]).collect();
+        for verify in [false, true] {
+            let mut got = batch.clone();
+            let (counts, sample) = select_overwrites(&mut got, |w| (w.0, w.1, w.2), Some(|rows, spans| {
+                assert_eq!(rows.len(), spans.len());
+                assert!(spans.windows(2).all(|pair| pair[0].start <= pair[1].start));
+                [0; 10]
+            }), true, verify, false);
+            assert_eq!(got, want);
+            assert_eq!(counts.skipped_writes as usize, batch.len() - want.len());
+            assert_eq!(sample.verified, verify);
+            assert!(!sample.mismatch);
+        }
+    }
+}
+
+#[derive(Default)]
+struct FilterWindow {
+    batches: u64,
+    input_writes: u64,
+    input_bytes: u64,
+    skipped_writes: u64,
+    skipped_bytes: u64,
+    invalid_batches: u64,
+    filter_elapsed_ns: u64,
+    sample_batches: u64,
+    sample_writes: u64,
+    sample_extract_ns: u64,
+    sample_order_ns: u64,
+    sample_visibility_ns: u64,
+    sample_compact_ns: u64,
+    verify_batches: u64,
+    verify_mismatches: u64,
+    verify_elapsed_ns: u64,
+}
+
+static FILTER_WINDOW: std::sync::LazyLock<Mutex<FilterWindow>> = std::sync::LazyLock::new(Default::default);
+
+fn filter_batch(queued: &mut Vec<Queued>, reuse_plan: bool) -> Option<Vec<usize>> {
+    let layout_enabled = crate::cardzones::times();
+    let geometry = layout_enabled && sample_layout();
+    if !skip_overwritten() {
+        if layout_enabled {
+            let (counts, elapsed) = if geometry {
+                let start = std::time::Instant::now();
+                (lie(queued), ns(start))
+            } else { ([0; 10], 0) };
+            record_layout(queued.len() as u64, counts, elapsed);
+        }
+        return None;
+    }
+    static LARGE_BATCH: AtomicU64 = AtomicU64::new(0);
+    static VERIFY: OnceLock<bool> = OnceLock::new();
+    let sample = queued.len() >= 256 && LARGE_BATCH.fetch_add(1, Ordering::Relaxed) % 256 == 0;
+    let verify = sample && *VERIFY.get_or_init(|| {
+        std::env::var_os("LARP_VERIFY_HEAP_FILTER").is_some_and(|v| v == "1")
+    });
+    fn sorted_geometry(q: &[Queued], spans: &[WriteSpan]) -> [u64; 10] {
+        lie_sorted(spans.iter().map(|s| &q[s.index]))
+    }
+    let started = std::time::Instant::now();
+    let (counts, times) = select_overwrites(queued, |q| (q.at, q.offset, q.len),
+        geometry.then_some(sorted_geometry), sample, verify, reuse_plan);
+    let elapsed = ns(started).saturating_sub(times.diagnostic_only_ns).saturating_sub(times.verify_ns);
+    if layout_enabled {
+        record_layout(counts.input_writes, times.layout_counts, times.diagnostic_only_ns);
+    }
+    let mut w = FILTER_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    if sample {
+        w.sample_batches += 1;
+        w.sample_writes += counts.input_writes;
+        w.sample_extract_ns += times.extract_ns;
+        w.sample_order_ns += times.order_ns;
+        w.sample_visibility_ns += times.visibility_ns;
+        w.sample_compact_ns += times.compact_ns;
+        w.verify_batches += u64::from(times.verified);
+        w.verify_mismatches += u64::from(times.mismatch);
+        w.verify_elapsed_ns += times.verify_ns;
+    }
+    w.batches += 1;
+    w.input_writes += counts.input_writes;
+    w.input_bytes = w.input_bytes.saturating_add(counts.input_bytes);
+    w.skipped_writes += counts.skipped_writes;
+    w.skipped_bytes = w.skipped_bytes.saturating_add(counts.skipped_bytes);
+    w.invalid_batches += u64::from(counts.invalid_bounds);
+    w.filter_elapsed_ns = w.filter_elapsed_ns.saturating_add(elapsed);
+    times.planner_order
+}
+
+/// Raw batch totals since the preceding frame-meter window, including filtering
+/// time on the submitting thread. No per-copy atomics or recording-thread logs.
+fn overwritten_line(frames: f64) {
+    if !skip_overwritten() { return; }
+    let w = std::mem::take(&mut *FILTER_WINDOW.lock().unwrap_or_else(|e| e.into_inner()));
+    if w.batches != 0 {
+        tracing::info!(frames = frames as u64, batches = w.batches, input_writes = w.input_writes,
+            input_bytes = w.input_bytes, skipped_writes = w.skipped_writes, skipped_bytes = w.skipped_bytes,
+            invalid_batches = w.invalid_batches, filter_elapsed_ns = w.filter_elapsed_ns,
+            sample_batches = w.sample_batches, sample_writes = w.sample_writes,
+            sample_extract_ns = w.sample_extract_ns, sample_order_ns = w.sample_order_ns,
+            sample_visibility_ns = w.sample_visibility_ns, sample_compact_ns = w.sample_compact_ns,
+            verify_batches = w.verify_batches, verify_mismatches = w.verify_mismatches, verify_elapsed_ns = w.verify_elapsed_ns,
+            "heapfeed: overwritten upload filter");
+    }
+}
+
+#[cfg(test)]
+#[path = "heapfeed_overwrite_tests.rs"]
+mod overwrite_tests;
+
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
@@ -1614,8 +2087,8 @@ pub(crate) fn queued() -> bool {
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+pub(crate) fn take_for_send(number: u64, reuse_plan: bool) -> Option<(Vec<Queued>, ID3D12Resource, Option<Vec<usize>>)> {
+    let (mut queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
@@ -1628,10 +2101,11 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     if queued.is_empty() {
         return None;
     }
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
-    Some((queued, buffer))
+    // Every arena reservation was accounted for under the feed lock, even for
+    // a copy now dropped. Unsubmitted standalone staging buffers can drop here;
+    // each caller keeps or retires the surviving resources as before.
+    let order = filter_batch(&mut queued, reuse_plan);
+    Some((queued, buffer, order))
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -1639,22 +2113,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
-        }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
-    };
-    if queued.is_empty() {
-        return;
-    }
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
+    let Some((queued, buffer, _)) = take_for_send(number, false) else { return };
     let copies: Vec<CopyUp> = queued
         .iter()
         .map(|q| CopyUp {
