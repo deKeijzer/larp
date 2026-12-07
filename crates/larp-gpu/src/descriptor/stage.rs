@@ -2111,14 +2111,15 @@ fn range(view: &View) -> Option<(u64, u64)> {
 /// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
-pub(crate) fn sweep() {
+pub(crate) fn sweep() -> usize {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
     if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
-        return;
+        return 0;
     }
     let now = frame + 1;
+    let mut retired = 0;
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
         for (p, page) in table.0.iter().enumerate() {
             let Some(page) = page.get() else { continue };
@@ -2144,6 +2145,7 @@ pub(crate) fn sweep() {
                 // ends.
                 e.view.store(std::ptr::null_mut(), Release);
                 if let Some(kept) = held.take() {
+                    retired += 1;
                     count(let_go);
                     retire(Ended::Kept(kept));
                 }
@@ -2173,6 +2175,7 @@ pub(crate) fn sweep() {
             count_n(N::LetGoPlaced, gone.len() as u64);
         }
         // Out of their map and its index, they end.
+        retired += gone.len();
         retire_all(gone.into_iter().map(Ended::Kept));
         drop(unindexed);
     }
@@ -2184,6 +2187,7 @@ pub(crate) fn sweep() {
             mine.next_set(frame);
         }
     }
+    retired
 }
 
 /// What [`carry`] made of a placed buffer view named whole in its record,

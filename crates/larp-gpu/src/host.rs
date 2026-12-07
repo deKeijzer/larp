@@ -699,10 +699,10 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory).
-fn sweep() {
+fn sweep() -> (usize, usize) {
     tick();
     // Staged views, every few frames (`crate::descriptor::stage`).
-    crate::descriptor::stage::sweep();
+    let views = crate::descriptor::stage::sweep();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -711,10 +711,10 @@ fn sweep() {
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
     {
-        return;
+        return (views, 0);
     }
     crate::pipeline::save_lists_soon();
-    crate::shadow::let_go_idle();
+    (views, crate::shadow::let_go_idle())
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -1980,6 +1980,7 @@ const HELD_LATELY: usize = 8;
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
+    pub(crate) handoff: crate::list_handoff::Recording,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
@@ -6282,7 +6283,10 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            let handoff = crate::list_handoff::Recording::default();
+            if open && crate::list_handoff::jobs_enabled() { handoff.reset(); }
             Ok(HostList {
+                handoff,
                 list,
                 list7,
                 deferred: Mutex::default(),
@@ -8670,13 +8674,16 @@ impl Host {
         submitted: &mut [u64; 2],
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
+        handoff: &crate::list_handoff::Submit, submission: u64, offset: usize,
     ) -> windows::core::Result<u64> {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
+            let sent = crate::list_handoff::now();
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            handoff.sent(submission, queue, offset, lists.len(), sent, crate::list_handoff::now());
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -8705,18 +8712,21 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
+        handoff: &crate::list_handoff::Submit, submission: u64,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
+            let sent = crate::list_handoff::now();
             unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            handoff.sent(submission, queue, start, end - start, sent, crate::list_handoff::now());
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
         }
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
+        let last = self.send_lists(submitted, queue, &lists[start..], handoff, submission, start)?;
         Ok((marks, last))
     }
 
@@ -9140,6 +9150,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        let mut handoff = crate::list_handoff::Submit::begin(late);
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -9156,6 +9167,7 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        handoff.locked();
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -9199,16 +9211,40 @@ impl Host {
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
+            static TRACE_SWEEP: OnceLock<bool> = OnceLock::new();
+            let sample = (*TRACE_SWEEP.get_or_init(|| std::env::var_os("LARP_TRACE_SWEEP").is_some_and(|v| v == "1")))
+                .then(|| {
+                    let began = std::time::Instant::now();
+                    (began, crate::frame::current(), crate::queue::trace_timestamp_us(began))
+                });
             #[cfg(feature = "diagnostics")]
             let waiting = std::time::Instant::now();
             self.settle(&mut submitted, WHY_SYNC);
+            let cleanup = sample.as_ref().map(|_| std::time::Instant::now());
             #[cfg(feature = "diagnostics")]
             {
                 READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
                 READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
-            sweep();
+            let (views_retired, windows_retired) = sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+            if let (Some((began, frame_begin, begin_us)), Some(cleanup)) = (sample, cleanup) {
+                let ended = std::time::Instant::now();
+                // The submission lock serializes STARTED. This submission claims its number below.
+                tracing::info!(
+                    submission = started() + 1,
+                    queue,
+                    frame_begin,
+                    frame_end = crate::frame::current(),
+                    begin_us,
+                    end_us = crate::queue::trace_timestamp_us(ended),
+                    drain_us = (cleanup - began).as_micros() as u64,
+                    cleanup_us = (ended - cleanup).as_micros() as u64,
+                    views_retired,
+                    windows_retired,
+                    "forced retirement sweep after waiting for all flights"
+                );
+            }
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
@@ -9409,7 +9445,9 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                let native = list.list.cast().ok();
+                if native.is_some() { handoff.primary(lists.len(), &list.handoff); }
+                lists.push(native);
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -9551,7 +9589,7 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                self.send_groups(&mut submitted, queue, &lists, &ends, &handoff, this_submission)
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
@@ -9622,12 +9660,15 @@ impl Host {
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(crate::queues::GRAPHICS);
+        let mut group_offset = 0;
         for (i, group) in groups.iter().enumerate() {
+            let offset = group_offset;
+            group_offset += group.len();
             let _zone = larp_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
+                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group, &handoff, this_submission, offset).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
@@ -10161,6 +10202,7 @@ impl HostList {
             ));
         }
         self.closed_side(LEASE_LIST);
+        self.handoff.closed();
     }
 
     /// Opens the list for recording on one of this thread's allocators,
@@ -10183,6 +10225,7 @@ impl HostList {
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
+        self.handoff.reset();
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -13014,6 +13057,8 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            crate::draw_constant_stats::report();
+            crate::table_list_stats::report();
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

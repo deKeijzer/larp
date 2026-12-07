@@ -210,6 +210,16 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
 }
 
+/// Snapshot the title queue call on every closed, potentially detached part.
+pub(crate) fn handoff_requested(this: This, at: u64) {
+    if this.is_null() { return }
+    // SAFETY: the same closed title lists accepted by host_lists_of.
+    let list = unsafe { &*this.cast::<List>() };
+    for part in list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()) {
+        part.handoff.requested(at);
+    }
+}
+
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
 /// ours (its function table is ours) and has a host list: for work of the layer's that a
 /// hooked call of the title records in the middle of the list (`crate::rt`).

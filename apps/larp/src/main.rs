@@ -170,6 +170,8 @@ enum Console {
 
 fn main() -> Result<()> {
     larp_core::logging::init();
+    let _list_handoff = larp_hle::start_list_handoff_trace();
+    let _pipeline_trace = larp_hle::start_pipeline_trace();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -215,6 +217,7 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            let _learning = execute.then(larp_hle::start_pipeline_learning);
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);

@@ -21,8 +21,11 @@
 //! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case). Each step happens
 //! once, at the first poll at or after its moment; steps due at the same
 //! poll happen in file order. A bad line refuses the whole script.
+//! With `LARP_INPUT_ARM_FILE`, the first poll to observe that file establishes
+//! frame zero and time zero for the script. Host controls work while waiting.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::{
@@ -171,6 +174,10 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
 struct Scripted {
     host: Box<dyn Source>,
     started: Instant,
+    arm_file: Option<PathBuf>,
+    next_arm_check: Instant,
+    arm_frame: Option<u64>,
+    finished: bool,
     /// Steps still to happen, in file order.
     pending: Vec<Step>,
     buttons: u32,
@@ -181,10 +188,34 @@ struct Scripted {
 }
 
 impl Scripted {
+    fn note_finish(&mut self, frame: u64) {
+        if !self.finished && self.pending.is_empty() && self.releases.is_empty() {
+            if let Some(base) = self.arm_frame {
+                tracing::info!(title_frame = frame, host_draws = larp_gpu::frame::recorded_draws(), elapsed_frames = frame.saturating_sub(base),
+                    elapsed_ms = self.started.elapsed().as_millis() as u64, "input route finished");
+            }
+            self.finished = true;
+        }
+    }
+
     /// Brings the script up to now: releases first, so a press made in this
     /// poll is seen down by at least one reading.
     fn advance(&mut self) {
         let now = Instant::now();
+        if let Some(path) = &self.arm_file {
+            if now < self.next_arm_check {
+                return;
+            }
+            self.next_arm_check = now + Duration::from_millis(100);
+            if !path.is_file() {
+                return;
+            }
+            let frame = larp_gpu::frame::current();
+            tracing::info!(title_frame = frame, host_draws = larp_gpu::frame::recorded_draws(), marker = %path.display(), "input route armed");
+            self.arm_frame = Some(frame);
+            self.started = now;
+            self.arm_file = None;
+        }
         let buttons = &mut self.buttons;
         self.releases.retain(|&(at, bit)| {
             let due = at <= now;
@@ -194,18 +225,26 @@ impl Scripted {
             !due
         });
         if self.pending.is_empty() {
+            if !self.finished && self.arm_frame.is_some() {
+                self.note_finish(larp_gpu::frame::current());
+            }
             return;
         }
         let elapsed = now.saturating_duration_since(self.started);
         let frame = larp_gpu::frame::current();
+        let relative_frame = frame.saturating_sub(self.arm_frame.unwrap_or(0));
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
-            When::Frame(at) => frame >= at,
+            When::Frame(at) => relative_frame >= at,
         };
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
         self.pending = left;
         for step in due {
+            if self.arm_frame.is_some() {
+                tracing::info!(title_frame = frame, host_draws = larp_gpu::frame::recorded_draws(), elapsed_frames = relative_frame,
+                    action = %step.what, "input route step");
+            }
             tracing::debug!(
                 "input script: frame {frame}, {:.1} s: {}",
                 elapsed.as_secs_f64(),
@@ -222,6 +261,7 @@ impl Scripted {
                 What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
             }
         }
+        self.note_finish(frame);
     }
 
     /// The host pad with the script's state on top.
@@ -317,6 +357,11 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
     match parse(&text) {
         Ok(steps) => {
             let started = process_start();
+            let arm_file = std::env::var_os("LARP_INPUT_ARM_FILE")
+                .filter(|p| !p.is_empty()).map(PathBuf::from);
+            if let Some(path) = &arm_file {
+                tracing::info!(marker = %path.display(), "input route waiting for playable scene");
+            }
             tracing::info!(
                 path = %path.display(),
                 steps = steps.len(),
@@ -326,6 +371,10 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             Box::new(Scripted {
                 host,
                 started,
+                arm_file,
+                next_arm_check: Instant::now(),
+                arm_frame: None,
+                finished: false,
                 pending: steps,
                 buttons: 0,
                 releases: Vec::new(),

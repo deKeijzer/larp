@@ -910,7 +910,25 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 mod created;
 pub(crate) mod host;
+mod learned;
+mod learned_budget;
 mod make;
+mod retained;
+mod timeline;
+pub use timeline::{PipelineTraceGuard, start_pipeline_trace};
+
+pub struct PipelineLearningGuard(());
+
+pub fn start_pipeline_learning() -> PipelineLearningGuard {
+    learned::initialize();
+    PipelineLearningGuard(())
+}
+
+impl Drop for PipelineLearningGuard {
+    fn drop(&mut self) {
+        learned::shutdown();
+    }
+}
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.

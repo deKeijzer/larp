@@ -16,6 +16,9 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod list_handoff;
+pub mod record_job;
+pub use list_handoff::start as start_list_handoff_trace;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -67,6 +70,8 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod draw_constant_stats;
+mod table_list_stats;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;

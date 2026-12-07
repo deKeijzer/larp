@@ -96,6 +96,11 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// Total host draws recorded so far, as a workload check for scripted route markers.
+pub fn recorded_draws() -> u64 {
+    crate::draw::drawn()
+}
+
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
 /// wait for it ended on.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];

@@ -305,6 +305,19 @@ thread_local! {
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
 }
 
+thread_local! {
+    static TRACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn trace_creation<T>(make: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { TRACED.set(self.0); }
+    }
+    let _restore = Restore(TRACED.replace(true));
+    make()
+}
+
 /// `make`'s result and whether it was passed over: with `warming`, a
 /// pipeline [`pipeline`] is asked for on this thread
 /// meanwhile is not created if its entry is on disk or queued for the
@@ -465,13 +478,22 @@ pub(crate) fn pipeline(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match read(name) {
+    let entry = read(name);
+    if TRACED.get() {
+        let outcome = match &entry { Found::Blob(_) => "hit", Found::Absent => "absent", Found::Damaged => "damaged" };
+        tracing::info!(name, outcome, lookup_us = began.elapsed().as_micros() as u64, "pipeline: traced blob lookup");
+    }
+    let (found, replace) = match entry {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
                 create(Some(&blob))
             };
+            if TRACED.get() {
+                tracing::info!(name, bytes = blob.len(), driver_us = created.elapsed().as_micros() as u64,
+                    result = ?made.as_ref().err().map(|e| e.code().0), "pipeline: traced create with blob");
+            }
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
@@ -517,7 +539,12 @@ pub(crate) fn pipeline(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        let result = create(None);
+        if TRACED.get() {
+            tracing::info!(name, reason = %found, driver_us = created.elapsed().as_micros() as u64,
+                result = ?result.as_ref().err().map(|e| e.code().0), "pipeline: traced create without blob");
+        }
+        result?
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
